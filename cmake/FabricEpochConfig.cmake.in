@@ -2,7 +2,7 @@
 
 include(CMakeFindDependencyMacro)
 
-if(NOT WIN32)
+if(@FABRIC_EPOCH_NEEDS_THREADS@)
   find_dependency(Threads)
 endif()
 

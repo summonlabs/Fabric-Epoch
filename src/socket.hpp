@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 
@@ -13,7 +14,13 @@ namespace fabric_epoch::net {
 /// Initializes the platform socket layer once per process.
 void ensure_initialized();
 
-/// RAII socket handle. Move-only; closing is idempotent.
+/// Asked every time a transfer has to wait for the peer, at least once per wait
+/// slice. It gives up by throwing. That is how the owning thread observes a
+/// deadline or a stop request without another thread touching the handle.
+using WhileWaiting = std::function<void()>;
+
+/// RAII socket handle. Move-only; closing is idempotent. Every connection is
+/// non-blocking: a transfer never blocks outside its bounded wait slices.
 class Socket {
  public:
   Socket() = default;
@@ -28,27 +35,24 @@ class Socket {
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] std::intptr_t native() const noexcept { return handle_; }
 
-  /// Idempotent close. Shuts the connection down in both directions first so
-  /// that a blocked receive on another thread is released, then closes.
+  /// Idempotent close: ends the connection in both directions, then closes.
+  /// Only the thread that owns the socket may call it.
   void close() noexcept;
 
   /// Releases ownership of the handle without closing it.
   [[nodiscard]] std::intptr_t release() noexcept;
 
-  /// Applies a receive budget to this socket. A peer that stops in the middle
-  /// of a frame is then released within the budget instead of pinning the
-  /// session thread indefinitely.
-  void set_receive_timeout(std::uint32_t timeout_milliseconds);
-
-  void send_all(std::span<const std::byte> data);
+  /// Sends every byte. Throws EpochError(IoFailure) when the peer is gone.
+  void send_all(std::span<const std::byte> data, const WhileWaiting& while_waiting);
 
   /// Reads exactly the requested number of bytes. Returns false when the peer
-  /// closed cleanly before any byte of this read arrived. Throws EpochError on
-  /// a truncated read or a genuine socket error.
-  [[nodiscard]] bool recv_exact(std::span<std::byte> data);
+  /// closed or reset the connection before any byte of this read arrived.
+  /// Throws EpochError(IoFailure) when the connection ended within the read.
+  [[nodiscard]] bool recv_exact(std::span<std::byte> data, const WhileWaiting& while_waiting);
 
   /// Waits until the socket is readable or the budget expires. Returns true
-  /// when readable (data or close), false on timeout. Never blocks beyond the
+  /// when readable (data, close or a socket error, which the next read then
+  /// reports), false on timeout. Never blocks beyond the
   /// budget, which is what lets an owning thread observe a stop request.
   [[nodiscard]] bool wait_readable(std::uint32_t timeout_milliseconds);
 
@@ -64,12 +68,14 @@ class Listener {
 
   Listener(const Listener&) = delete;
   Listener& operator=(const Listener&) = delete;
+  Listener(Listener&& other) noexcept;
+  Listener& operator=(Listener&& other) noexcept;
 
   /// Binds and starts listening. Throws EpochError(IoFailure) on failure.
   void bind_and_listen(const std::string& address, std::uint16_t port, std::size_t backlog);
 
   /// Waits up to the supplied budget for an inbound connection. Returns an
-  /// invalid Socket on timeout. The caller observes its own stop flag between
+  /// invalid Socket on timeout and after a failed accept. The caller observes its own stop flag between
   /// calls, so the listener handle is only ever touched by its owning thread.
   [[nodiscard]] Socket accept_one(std::uint32_t wait_milliseconds);
 

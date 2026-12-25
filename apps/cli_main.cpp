@@ -104,13 +104,16 @@ int inspect_store(const Arguments& arguments) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
   try {
     const Arguments arguments = parse_arguments(argc, argv);
-    if (arguments.positional.empty()) {
+    if (arguments.has("help") || arguments.positional.empty()) {
       print_usage();
       return arguments.has("help") ? 0 : 1;
     }
+    arguments.require_only({"host", "port", "store", "participant", "boot", "scope", "epoch", "incarnation",
+                            "grant", "reason", "cause"},
+                           {}, 1);
     const std::string command = arguments.positional.front();
 
     if (command == "version") {
@@ -127,11 +130,11 @@ int main(int argc, char** argv) {
 
     ClientOptions client_options;
     client_options.host = arguments.get_or("host", "127.0.0.1");
-    const auto port = arguments.get_unsigned("port");
+    const auto port = arguments.get_port("port", 1);
     if (!port.has_value()) {
       throw invalid_argument("--port is required for coordinator commands");
     }
-    client_options.port = static_cast<std::uint16_t>(*port);
+    client_options.port = *port;
 
     CoordinatorClient client(std::move(client_options));
     client.connect();
@@ -341,4 +344,16 @@ int main(int argc, char** argv) {
     std::cerr << "error " << error.what() << std::endl;
     return 3;
   }
+}
+
+int main(int argc, char** argv) {
+  const int code = run(argc, argv);
+  // The output is the purpose of this program: a script must not take a result
+  // that was never written for a success.
+  std::cout.flush();
+  if (code == 0 && !std::cout) {
+    std::cerr << "error cannot write the output" << std::endl;
+    return 2;
+  }
+  return code;
 }

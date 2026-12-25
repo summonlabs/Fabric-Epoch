@@ -20,6 +20,9 @@ set(FABRIC_EPOCH_TEST_SUITES
   concurrency
   property
   adversarial
+  contract_storage
+  contract_authority
+  contract_network
   scale)
 
 add_library(fabric_epoch_test_support STATIC test_harness.cpp)
@@ -45,15 +48,26 @@ if(FABRIC_EPOCH_BUILD_DISTRIBUTED_TESTS AND FABRIC_EPOCH_BUILD_APPS)
 #define FABRIC_EPOCH_WORKER_EXE \"$<TARGET_FILE:fabric-epoch-worker>\"
 #define FABRIC_EPOCH_CLI_EXE \"$<TARGET_FILE:fabric-epoch-cli>\"
 ")
-  set_source_files_properties(test_distributed.cpp PROPERTIES
+  set_source_files_properties(test_distributed.cpp test_contract_network.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
 add_executable(fabric_epoch_tests ${FABRIC_EPOCH_TEST_SOURCES})
 target_link_libraries(fabric_epoch_tests PRIVATE fabric_epoch_test_support)
+if(WIN32)
+  target_link_libraries(fabric_epoch_tests PRIVATE ws2_32)
+endif()
 fabric_epoch_apply_warnings(fabric_epoch_tests)
 if(FABRIC_EPOCH_BUILD_DISTRIBUTED_TESTS AND FABRIC_EPOCH_BUILD_APPS)
   add_dependencies(fabric_epoch_tests fabric-epoch-coordinator fabric-epoch-worker fabric-epoch-cli)
+endif()
+
+# A shared library has to lie next to the programs that load it.
+get_target_property(FABRIC_EPOCH_LIBRARY_TYPE FabricEpoch TYPE)
+if(WIN32 AND FABRIC_EPOCH_LIBRARY_TYPE STREQUAL "SHARED_LIBRARY")
+  add_custom_command(TARGET fabric_epoch_tests POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+      "$<TARGET_FILE:FabricEpoch>" "$<TARGET_FILE_DIR:fabric_epoch_tests>")
 endif()
 
 add_test(NAME fabric_epoch_tests COMMAND fabric_epoch_tests)

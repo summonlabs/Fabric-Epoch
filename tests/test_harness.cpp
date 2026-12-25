@@ -27,6 +27,7 @@ extern char** environ;
 namespace fe_test {
 namespace {
 
+#if defined(_WIN32)
 std::string quote(const std::string& text) {
   std::string out = "\"";
   for (const char c : text) {
@@ -41,6 +42,7 @@ std::string quote(const std::string& text) {
   out += '"';
   return out;
 }
+#endif
 
 [[nodiscard]] std::uint64_t entropy_identifier() {
   std::array<std::byte, 16> bytes{};

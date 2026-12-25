@@ -80,6 +80,7 @@ void encode_text(ByteWriter& writer, const BoundedText& text, const Limits& limi
     case MessageType::SnapshotRequest:
     case MessageType::ExplainRequest:
     case MessageType::RetireParticipant:
+    case MessageType::Shutdown:
       return true;
     default:
       return false;
@@ -109,15 +110,28 @@ void encode_token(ByteWriter& writer, const AuthorityToken& token) {
   return token;
 }
 
+/// An explanation describes a decision that has already been taken, so a detail
+/// above the bound (a set of many scopes, for example) must not keep the
+/// decision itself from its caller. It is cut with a visible mark.
+[[nodiscard]] std::string bounded_detail(const std::string& text, const Limits& limits) {
+  if (text.size() <= limits.max_string_size) {
+    return text;
+  }
+  constexpr std::string_view mark = "...[cut]";
+  if (limits.max_string_size <= mark.size()) {
+    return std::string(mark.substr(0, limits.max_string_size));
+  }
+  std::string out = text.substr(0, limits.max_string_size - mark.size());
+  out.append(mark);
+  return out;
+}
+
 void encode_explanation_payload(ByteWriter& writer, const Explanation& explanation, const Limits& limits) {
   writer.u16(static_cast<std::uint16_t>(explanation.code()));
   writer.u32(static_cast<std::uint32_t>(explanation.details().size()));
   for (const auto& detail : explanation.details()) {
-    if (detail.first.size() > limits.max_string_size || detail.second.size() > limits.max_string_size) {
-      throw malformed("explanation detail exceeds limits.max_string_size");
-    }
-    writer.string(detail.first);
-    writer.string(detail.second);
+    writer.string(bounded_detail(detail.first, limits));
+    writer.string(bounded_detail(detail.second, limits));
   }
 }
 

@@ -215,6 +215,8 @@ The semantic replay identity deliberately **excludes** `expected_epoch`,
 `expected_registration_generation` and free-form provenance, so a caller retrying with refreshed
 expectation fields is still recognised as an exact retry instead of being mistaken for a new
 incarnation.
+A registration retried after an epoch advancement ended the incarnation it had registered is answered
+with `REVALIDATION_REQUIRED`: live authority does not survive the epoch, so it is not reported as live.
 
 ## 6. One current incarnation
 
@@ -388,7 +390,7 @@ Concretely:
 One versioned, integrity-checked image per store:
 
 ```
-magic "FBEP" (4 bytes) | format version (4) | payload length (4)
+magic 0x46424550 "FBEP" (4 bytes) | format version (4) | payload length (4)
 | payload | SHA-256 trailer (32)
 ```
 
@@ -420,8 +422,8 @@ in-memory state back and propagates an error.
 
 The store maintains a sidecar watermark file recording the highest epoch ever persisted. On load, an
 image whose epoch is below the watermark is rejected as a rollback. Images that are internally
-inconsistent - a current epoch below a recorded transition target, a fencing floor at or below a
-recorded fence generation, an active incarnation the allocator never issued, a boot listed as both
+inconsistent - a current epoch below a recorded transition target, a fencing floor below a recorded
+fence generation, an active incarnation the allocator never issued, a boot listed as both
 current and fenced, duplicated participant records, one worker boot bound to two participants,
 delegated grants without a parent, absurd counts, trailing bytes - are rejected as corrupt.
 
@@ -568,7 +570,8 @@ ctest --test-dir build/release --output-on-failure
 The suites are: `identity`, `scope`, `explanation`, `epoch_arithmetic`,
 `persistence`, `corruption`, `registration`, `validation`, `fencing`,
 `grants`, `reincarnation`, `snapshot_digest`, `protocol`, `limits`,
-`concurrency`, `property`, `adversarial`, `scale` and `distributed`.
+`concurrency`, `property`, `adversarial`, `contract_storage`,
+`contract_authority`, `contract_network`, `scale` and `distributed`.
 
 **No watchdog or framework timeout is configured anywhere** - not in CTest, not in the harness, not in
 the test binaries. A hanging test is a defect and must surface as a hang. Two bounded waits exist, both
@@ -697,8 +700,9 @@ tests:
 * **No worker or session thread is joined while holding a lock that thread needs.** The thread list is
   swapped out under the registry mutex and joined after it is released.
 * **No coordinator stop under a session lock, and no self-join.** `stop()` is idempotent, sets a stop
-  flag, joins the accept thread, then joins session threads with no mutex held. It is never called from
-  a session thread, and the reaper only joins threads that have already signalled completion.
+  flag, joins the accept thread, then joins session threads while holding no mutex that they take. It is
+  never called from a session thread, and the reaper only joins threads that have already signalled
+  completion.
 * **No reversed lock ordering.** Exactly two mutexes can appear on a server session path - the runtime
   lock and the server session-registry mutex - and they are never held simultaneously.
 * **Snapshot digests are computed under the shared lock only**, from a snapshot value no other thread

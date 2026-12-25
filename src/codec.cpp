@@ -22,13 +22,8 @@ namespace {
 constexpr std::size_t kMaxParticipantIdLength = ParticipantId::max_length;
 constexpr std::size_t kMaxScopeSubjectLength = AuthorityScope::max_subject_length;
 
-/// Structural ceilings used when decoding a durable image. The loading
-/// process's configurable retention limits bound what it will *add*; they must
-/// not make an image written under a larger configuration unloadable.
-constexpr std::size_t kAbsoluteMaxRecords = 4u * 1024u * 1024u;
-constexpr std::size_t kAbsoluteMaxScopesPerSet = 64;
-constexpr std::size_t kAbsoluteMaxDurableText = 4096;
-
+/// The loading process's configurable retention limits bound what it will *add*;
+/// they must not make an image written under a larger configuration unloadable.
 [[nodiscard]] Limits structural_limits(const Limits& limits) {
   Limits structural = limits;
   structural.max_participants = kAbsoluteMaxRecords;
@@ -58,13 +53,6 @@ constexpr std::size_t kAbsoluteMaxDurableText = 4096;
     throw malformed("malformed bounded text");
   }
   return BoundedText::from_validated(text);
-}
-
-void encode_bounded_text(ByteWriter& writer, const BoundedText& text, const Limits& limits) {
-  if (!BoundedText::is_valid(text.value(), limits.max_string_size)) {
-    throw malformed("bounded text exceeds limits.max_string_size");
-  }
-  writer.string(text.value());
 }
 
 }  // namespace
@@ -444,7 +432,7 @@ DurableState decode_durable_payload(std::span<const std::byte> payload, const Li
   if (transition_count > limits.max_transition_history) {
     throw resource_limit("transition count exceeds limits.max_transition_history");
   }
-  if (static_cast<std::uint64_t>(transition_count) * 65u > reader.remaining()) {
+  if (static_cast<std::uint64_t>(transition_count) * 61u > reader.remaining()) {
     throw malformed("transition count exceeds remaining durable input");
   }
   for (std::uint32_t i = 0; i < transition_count; ++i) {

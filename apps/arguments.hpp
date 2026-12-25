@@ -2,6 +2,8 @@
 // Minimal deterministic command-line parsing shared by the Fabric Epoch tools.
 #pragma once
 
+#include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -23,6 +25,13 @@ struct Arguments {
   [[nodiscard]] std::vector<std::string> get_all(std::string_view key) const;
   [[nodiscard]] std::string get_or(std::string_view key, std::string fallback) const;
   [[nodiscard]] std::optional<std::uint64_t> get_unsigned(std::string_view key) const;
+  /// A value outside lowest..65535 is refused, never reduced to 16 bits.
+  [[nodiscard]] std::optional<std::uint16_t> get_port(std::string_view key, std::uint16_t lowest) const;
+
+  /// Refuses what the program would otherwise silently ignore: options it does
+  /// not know, a value behind a flag, and surplus positional arguments.
+  void require_only(std::initializer_list<std::string_view> with_value,
+                    std::initializer_list<std::string_view> flags, std::size_t max_positional) const;
 };
 
 /// Parses "--key value", "--flag" and positional arguments. A malformed

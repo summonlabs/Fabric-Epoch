@@ -27,7 +27,10 @@ struct ClientOptions {
 
 /// Blocking request/response client for the Fabric Epoch protocol. One client
 /// owns one connection; calls are serialized internally so a client may be
-/// shared between threads.
+/// shared between threads. An exchange that fails, or an answer that does not
+/// belong to the request, closes the connection: connected() is then false and
+/// the client can connect() again. close() ends a call that another thread is
+/// waiting in.
 class CoordinatorClient {
  public:
   explicit CoordinatorClient(ClientOptions options);

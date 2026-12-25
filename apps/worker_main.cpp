@@ -46,14 +46,16 @@ int main(int argc, char** argv) {
       std::cout << "fabric-epoch-worker " << version_full() << "\n";
       return 0;
     }
+    arguments.require_only({"host", "port", "participant", "scope", "boot", "policy", "provenance"},
+                           {"idle"}, 0);
 
     ClientOptions client_options;
     client_options.host = arguments.get_or("host", "127.0.0.1");
-    const auto port = arguments.get_unsigned("port");
+    const auto port = arguments.get_port("port", 1);
     if (!port.has_value()) {
       throw invalid_argument("--port is required");
     }
-    client_options.port = static_cast<std::uint16_t>(*port);
+    client_options.port = *port;
 
     CoordinatorClient client(std::move(client_options));
     client.connect();

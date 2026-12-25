@@ -9,7 +9,9 @@
 #include <windows.h>
 
 #include <bcrypt.h>
+#if defined(_MSC_VER)
 #pragma comment(lib, "bcrypt.lib")
+#endif
 #else
 #include <fstream>
 #endif

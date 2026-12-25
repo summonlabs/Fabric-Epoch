@@ -129,7 +129,11 @@ fabric_epoch_apply_warnings(FabricEpoch)
 
 if(WIN32)
   target_link_libraries(FabricEpoch PRIVATE ws2_32 bcrypt)
-else()
+endif()
+# Only the Microsoft runtime brings threads along by itself.
+set(FABRIC_EPOCH_NEEDS_THREADS OFF)
+if(NOT MSVC)
+  set(FABRIC_EPOCH_NEEDS_THREADS ON)
   find_package(Threads REQUIRED)
   target_link_libraries(FabricEpoch PUBLIC Threads::Threads)
 endif()

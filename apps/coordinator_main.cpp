@@ -44,14 +44,18 @@ int main(int argc, char** argv) {
       std::cout << "fabric-epoch-coordinator " << version_full() << "\n";
       return 0;
     }
-    if (arguments.positional.size() > 0) {
-      throw invalid_argument("unexpected positional argument");
-    }
+    arguments.require_only({"store", "bind", "port", "replacement-policy", "provenance"},
+                           {"allow-multi-incarnation", "no-advance-on-open"}, 0);
 
     EpochRuntimeOptions runtime_options;
     runtime_options.store_path = arguments.require("store");
-    runtime_options.provenance =
-        BoundedText::from_validated(arguments.get_or("provenance", "fabric-epoch-coordinator"));
+    const std::string provenance = arguments.get_or("provenance", "fabric-epoch-coordinator");
+    if (!BoundedText::is_valid(provenance, runtime_options.limits.max_string_size)) {
+      // It becomes part of the durable image, which would not load again.
+      throw invalid_argument("--provenance must be printable ASCII of at most " +
+                             std::to_string(runtime_options.limits.max_string_size) + " characters");
+    }
+    runtime_options.provenance = BoundedText::from_validated(provenance);
     runtime_options.allow_multi_incarnation = arguments.has("allow-multi-incarnation");
     runtime_options.advance_epoch_on_open = !arguments.has("no-advance-on-open");
     const std::string policy = arguments.get_or("replacement-policy", "REQUIRE_EXPLICIT_FENCE");
@@ -63,15 +67,18 @@ int main(int argc, char** argv) {
       throw invalid_argument("unknown --replacement-policy value");
     }
 
-    EpochRuntime runtime(std::move(runtime_options));
-
     CoordinatorServerOptions server_options;
     server_options.bind_address = arguments.get_or("bind", "127.0.0.1");
-    const auto port = arguments.get_unsigned("port");
-    server_options.port = port.has_value() ? static_cast<std::uint16_t>(*port) : 0;
+    server_options.port = arguments.get_port("port", 0).value_or(0);
+
+    // The address comes first: opening the runtime advances the durable epoch,
+    // which a coordinator that cannot serve must not do.
+    ListeningAddress address(server_options.bind_address, server_options.port,
+                             server_options.limits.listen_backlog);
+    EpochRuntime runtime(std::move(runtime_options));
 
     CoordinatorServer server(runtime, std::move(server_options));
-    server.start();
+    server.start(std::move(address));
 
     std::cout << "coordinator ready address=" << arguments.get_or("bind", "127.0.0.1")
               << " port=" << server.port()

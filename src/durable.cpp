@@ -7,17 +7,44 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "codec.hpp"
 #include "fabric_epoch/error.hpp"
 
 namespace fabric_epoch {
 namespace {
 
-/// Structural ceilings for a decoded durable image. These are deliberately
-/// independent of the configurable Limits: a store written by a process with
-/// larger retention settings must remain loadable, and the ceiling still stops
-/// an absurd declaration before it reaches the allocator.
-constexpr std::size_t kAbsoluteMaxRecords = 4u * 1024u * 1024u;
-constexpr std::size_t kAbsoluteMaxScopesPerSet = 64;
+using detail::kAbsoluteMaxRecords;
+
+// The decoder refuses malformed identifiers, scopes, texts and codes. Values
+// that never went through their parsers are therefore refused before a save as
+// well: one of them in the image would make the whole store unloadable.
+
+void require_loadable(const ParticipantId& id) {
+  if (!detail::is_valid_identifier_text(id.value(), ParticipantId::max_length)) {
+    throw corrupt("durable record carries a malformed participant identifier");
+  }
+}
+
+void require_loadable(const BoundedText& text) {
+  if (text.value().size() > detail::kAbsoluteMaxDurableText) {
+    throw resource_limit("durable text length exceeds the structural ceiling");
+  }
+  if (!BoundedText::is_valid(text.value(), detail::kAbsoluteMaxDurableText)) {
+    throw corrupt("durable record carries a malformed text");
+  }
+}
+
+void require_loadable(const ScopeSet& scopes) {
+  if (scopes.size() > detail::kAbsoluteMaxScopesPerSet) {
+    throw resource_limit("durable scope count exceeds the structural ceiling");
+  }
+  for (const auto& scope : scopes.scopes()) {
+    if (!scope_kind_from_wire(static_cast<std::uint8_t>(scope.kind())).has_value() ||
+        !detail::is_valid_identifier_text(scope.subject(), AuthorityScope::max_subject_length)) {
+      throw corrupt("durable record carries a malformed authority scope");
+    }
+  }
+}
 
 }  // namespace
 
@@ -57,7 +84,8 @@ void validate_durable_state(const DurableState& state) {
   if (state.current_epoch.is_zero()) {
     if (!state.participants.empty() || !state.grants.empty() || !state.recent_fences.empty() ||
         !state.transitions.empty() || !state.coordinator_boot.is_nil() || !state.generation.is_zero() ||
-        !state.registration_floor.is_zero() || !state.fence_floor.is_zero()) {
+        !state.registration_floor.is_zero() || !state.fence_floor.is_zero() ||
+        !state.control_attempts.empty()) {
       throw corrupt("durable image declares an unestablished epoch while carrying authority state");
     }
     return;
@@ -87,6 +115,11 @@ void validate_durable_state(const DurableState& state) {
     if (participant.id.empty()) {
       throw corrupt("durable participant record has an empty identifier");
     }
+    require_loadable(participant.id);
+    require_loadable(participant.scopes);
+    if (!incarnation_policy_from_wire(static_cast<std::uint8_t>(participant.policy)).has_value()) {
+      throw corrupt("durable participant declares an unknown incarnation policy");
+    }
     if (!participant_ids.insert(participant.id.value()).second) {
       throw corrupt("durable image contains a duplicate participant record");
     }
@@ -100,7 +133,8 @@ void validate_durable_state(const DurableState& state) {
       if (participant.active_boot.is_nil()) {
         throw corrupt("durable participant declares a nil active worker boot");
       }
-      if (participant.active_incarnation >= participant.next_incarnation) {
+      if (participant.active_incarnation.is_zero() ||
+          participant.active_incarnation >= participant.next_incarnation) {
         throw corrupt("durable active incarnation was never issued by the incarnation allocator");
       }
       if (participant.retired) {
@@ -134,6 +168,10 @@ void validate_durable_state(const DurableState& state) {
         kAbsoluteMaxRecords) {
       throw resource_limit("durable participant active incarnation count exceeds the structural ceiling");
     }
+    if (participant.policy == IncarnationPolicy::SingleIncarnation &&
+        participant.extra_incarnations.size() + (participant.has_active_boot ? 1u : 0u) > 1) {
+      throw corrupt("durable single-incarnation participant declares more than one active incarnation");
+    }
     for (const auto& incarnation : participant.extra_incarnations) {
       if (incarnation.boot.is_nil()) {
         throw corrupt("durable participant declares a nil worker boot");
@@ -146,7 +184,7 @@ void validate_durable_state(const DurableState& state) {
           throw corrupt("durable participant lists one worker boot twice as a current incarnation");
         }
       }
-      if (participant.next_incarnation <= incarnation.sequence) {
+      if (incarnation.sequence.is_zero() || participant.next_incarnation <= incarnation.sequence) {
         throw corrupt("durable participant incarnation allocator does not exceed an issued incarnation");
       }
       const auto inserted = boot_owner.emplace(incarnation.boot.to_string(), participant.id.value());
@@ -174,6 +212,9 @@ void validate_durable_state(const DurableState& state) {
       if (record.attempt.is_nil()) {
         throw corrupt("durable idempotency record has a nil attempt identifier");
       }
+      if (to_string(record.operation) == "UNKNOWN") {
+        throw corrupt("durable idempotency record names an unknown operation");
+      }
       if (!attempts.insert(record.attempt.to_string()).second) {
         throw corrupt("durable participant retains a duplicate attempt identifier");
       }
@@ -193,6 +234,15 @@ void validate_durable_state(const DurableState& state) {
   for (const auto& fence : state.recent_fences) {
     if (fence.boot.is_nil()) {
       throw corrupt("durable fence record has a nil worker boot");
+    }
+    require_loadable(fence.participant);
+    require_loadable(fence.note);
+    if (!fence_reason_from_wire(static_cast<std::uint8_t>(fence.reason)).has_value()) {
+      throw corrupt("durable fence record has an unknown reason");
+    }
+    if (const auto owner = boot_owner.find(fence.boot.to_string());
+        owner != boot_owner.end() && owner->second == fence.participant.value()) {
+      throw corrupt("durable image retains a fence record for a current worker boot");
     }
     if (fence.generation > state.fence_floor) {
       throw corrupt("durable fence record generation exceeds the durable fence floor");
@@ -219,9 +269,9 @@ void validate_durable_state(const DurableState& state) {
     if (grant.scopes.empty()) {
       throw corrupt("durable grant carries an empty scope set");
     }
-    if (grant.scopes.size() > kAbsoluteMaxScopesPerSet) {
-      throw resource_limit("durable grant scope count exceeds the structural ceiling");
-    }
+    require_loadable(grant.participant);
+    require_loadable(grant.scopes);
+    require_loadable(grant.provenance);
     if (grant.revoked && grant.revoked_at_epoch.value() > state.current_epoch.value()) {
       throw corrupt("durable grant revocation epoch is newer than the current epoch");
     }
@@ -259,6 +309,10 @@ void validate_durable_state(const DurableState& state) {
   for (const auto& transition : state.transitions) {
     if (transition.id.is_nil()) {
       throw corrupt("durable transition record has a nil identifier");
+    }
+    require_loadable(transition.provenance);
+    if (!epoch_transition_cause_from_wire(static_cast<std::uint8_t>(transition.cause)).has_value()) {
+      throw corrupt("durable transition record has an unknown cause");
     }
     if (!transition_ids.insert(transition.id.to_string()).second) {
       throw corrupt("durable image contains a duplicate transition identifier");

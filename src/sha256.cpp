@@ -125,7 +125,9 @@ void Sha256::update(std::span<const std::byte> data) noexcept {
   if (remaining == 0) {
     return;
   }
+#if defined(_MSC_VER)
   _Analysis_assume_(remaining < block_size);
+#endif
   for (std::size_t index = 0; index < remaining; ++index) {
     buffer_[index] = std::to_integer<std::uint8_t>(data[offset + index]);
   }

@@ -240,13 +240,11 @@ FE_TEST(concurrency, snapshots_taken_during_mutation_are_internally_consistent) 
     std::size_t previous = 0;
     while (!stop.load()) {
       const fe::AuthoritySnapshot snapshot = runtime.snapshot();
-      std::size_t active = 0;
       for (const auto& participant : snapshot.participants) {
         if (participant.active_incarnation_count() > 1 &&
             participant.policy == fe::IncarnationPolicy::SingleIncarnation) {
           inconsistent.store(true);
         }
-        active += participant.active_incarnation_count();
       }
       if (snapshot.participants.size() < previous) {
         inconsistent.store(true);

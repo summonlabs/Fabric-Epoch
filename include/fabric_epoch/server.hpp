@@ -21,10 +21,31 @@ struct CoordinatorServerOptions {
   /// not a test timeout: exceeding it produces an explicit structured failure.
   std::uint32_t io_wait_milliseconds = 250;
 
-  /// Budget for a peer to deliver one complete frame once it has started one.
-  /// A peer that stops mid-frame is disconnected with a protocol violation;
-  /// this is slow-peer defence, not a test timeout.
+  /// Budget for a peer to deliver one complete frame once it has started one,
+  /// and to take one complete answer. A peer that stops or trickles mid-frame,
+  /// or that does not read, is disconnected with a protocol violation; this is
+  /// slow-peer defence, not a test timeout.
   std::uint32_t frame_receive_budget_milliseconds = 2000;
+};
+
+/// A listening address that is taken before the runtime is opened. Opening a
+/// runtime advances the durable epoch, so a coordinator process takes its
+/// address first: one that cannot serve must not touch the epoch.
+class ListeningAddress {
+ public:
+  /// Throws EpochError(IoFailure) if the address cannot be bound.
+  ListeningAddress(const std::string& bind_address, std::uint16_t port, std::size_t backlog);
+  ~ListeningAddress();
+
+  ListeningAddress(ListeningAddress&&) noexcept;
+  ListeningAddress& operator=(ListeningAddress&&) noexcept;
+  ListeningAddress(const ListeningAddress&) = delete;
+  ListeningAddress& operator=(const ListeningAddress&) = delete;
+
+ private:
+  friend class CoordinatorServer;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 /// Single-authority coordinator transport. Fabric Epoch 1.0.0 is explicitly
@@ -44,11 +65,16 @@ class CoordinatorServer {
   CoordinatorServer& operator=(const CoordinatorServer&) = delete;
 
   /// Binds and starts accepting. Throws EpochError(IoFailure) if the address
-  /// cannot be bound.
+  /// cannot be bound. A server is started once: a further start, also after
+  /// stop(), throws EpochError(InvalidArgument).
   void start();
 
-  /// Idempotent, non-self-joining shutdown. Safe to call from any thread,
-  /// including a session thread.
+  /// Starts accepting on an address that has already been taken; bind_address
+  /// and port of the options are not used.
+  void start(ListeningAddress address);
+
+  /// Idempotent shutdown, safe to call from several threads at once: every call
+  /// returns when all sessions have ended.
   void stop();
 
   [[nodiscard]] std::uint16_t port() const;
@@ -57,7 +83,8 @@ class CoordinatorServer {
   /// True once a peer has requested an orderly coordinator shutdown.
   [[nodiscard]] bool shutdown_requested() const;
 
-  /// Blocks until a peer requests an orderly shutdown. The caller then calls
+  /// Blocks until a peer requests an orderly shutdown or stop() has ended the
+  /// server; shutdown_requested() tells which. The caller then calls
   /// stop() from a non-session thread: stop() never joins the calling thread,
   /// so a session handler must not call it.
   void wait_for_shutdown_request();

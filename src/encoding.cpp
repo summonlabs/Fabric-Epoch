@@ -12,7 +12,6 @@ namespace {
 /// Absolute ceiling for any single decoded allocation, independent of the
 /// configured limits. Prevents absurd counts from reaching the allocator even
 /// when a caller supplies a permissive Limits value.
-constexpr std::uint32_t kAbsoluteMaxElements = 4u * 1024u * 1024u;
 constexpr std::uint32_t kAbsoluteMaxBytes = 64u * 1024u * 1024u;
 
 }  // namespace

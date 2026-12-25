@@ -15,6 +15,15 @@
 
 namespace fabric_epoch::detail {
 
+/// Structural ceilings of a durable image. They are deliberately independent of
+/// the configurable Limits: a store written by a process with larger settings
+/// must remain loadable, and a ceiling still stops an absurd declaration. The
+/// validation that precedes every save and the decoder share these values, so
+/// whatever is saved can be loaded again.
+inline constexpr std::size_t kAbsoluteMaxRecords = 4u * 1024u * 1024u;
+inline constexpr std::size_t kAbsoluteMaxScopesPerSet = kAbsoluteMaxRecords;
+inline constexpr std::size_t kAbsoluteMaxDurableText = 64u * 1024u * 1024u;
+
 void encode_scope_set_canonical(ByteWriter& writer, const ScopeSet& scopes);
 [[nodiscard]] ScopeSet decode_scope_set_canonical(ByteReader& reader, const Limits& limits);
 

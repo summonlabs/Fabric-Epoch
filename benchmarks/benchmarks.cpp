@@ -346,6 +346,12 @@ int main(int argc, char** argv) {
     }
   }
 
+  static constexpr std::array<const char*, 8> kNames{"registration", "bulk",     "validation",  "fencing",
+                                                     "epoch",        "snapshot", "persistence", "grants"};
+  if (!all && std::find(kNames.begin(), kNames.end(), selection) == kNames.end()) {
+    std::fprintf(stderr, "unknown benchmark '%s'\n", selection.c_str());
+    return 2;
+  }
   auto selected = [&](const char* name) { return all || selection == name; };
 
   std::printf("Fabric Epoch %s benchmarks\n", std::string(fe::version_string).c_str());

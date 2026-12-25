@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -100,10 +101,11 @@ using detail::encode_scope_set_canonical;
 }
 
 /// Runs registered undo actions in reverse order unless committed, so a failed
-/// durability barrier leaves in-memory state exactly as it was.
+/// durability barrier or an exhausted counter leaves in-memory state exactly as
+/// it was. The final step rebuilds whatever is derived from that state.
 class UndoLog {
  public:
-  UndoLog() = default;
+  explicit UndoLog(std::function<void()> after_rollback) : after_rollback_(std::move(after_rollback)) {}
   UndoLog(const UndoLog&) = delete;
   UndoLog& operator=(const UndoLog&) = delete;
   ~UndoLog() { rollback(); }
@@ -115,10 +117,14 @@ class UndoLog {
       return;
     }
     committed_ = true;
+    if (actions_.empty()) {
+      return;
+    }
     for (auto it = actions_.rbegin(); it != actions_.rend(); ++it) {
       (*it)();
     }
     actions_.clear();
+    after_rollback_();
   }
 
   void commit() {
@@ -128,6 +134,7 @@ class UndoLog {
 
  private:
   std::vector<std::function<void()>> actions_;
+  std::function<void()> after_rollback_;
   bool committed_ = false;
 };
 
@@ -162,6 +169,12 @@ struct EpochRuntime::Impl {
   std::unordered_map<std::string, SessionBinding> session_index;
   std::unordered_map<std::string, std::string> boot_session_index;
   std::size_t active_workers = 0;
+  /// Fence records evicted since the fence index was built. The index holds
+  /// positions counted from that moment, because a batch records several fences
+  /// between two rebuilds.
+  std::size_t evicted_fences = 0;
+  /// Epoch of the durable image this process last loaded or wrote.
+  CoordinatorEpoch durable_epoch;
 
   explicit Impl(EpochRuntimeOptions runtime_options)
       : options(std::move(runtime_options)),
@@ -172,8 +185,16 @@ struct EpochRuntime::Impl {
     if (options.store_path.empty()) {
       throw invalid_argument("runtime store path must not be empty");
     }
+    if (!is_acceptable_text(options.provenance)) {
+      throw invalid_argument("runtime provenance text is malformed or exceeds limits.max_string_size");
+    }
 
+    // Some threading runtimes prepare a reader-writer lock only when it is first
+    // used and do that badly when several threads are the first ones at once
+    // (winpthreads). The first use therefore happens here, without company.
+    const std::unique_lock<std::shared_mutex> first_use(mutex);
     state = store.load();
+    durable_epoch = state.current_epoch;
     const bool established = !state.current_epoch.is_zero();
     const CoordinatorBootId boot = options.coordinator_boot.has_value() ? *options.coordinator_boot
                                                                        : CoordinatorBootId::generate();
@@ -198,6 +219,7 @@ struct EpochRuntime::Impl {
     grant_index.clear();
     grant_children.clear();
     active_workers = 0;
+    evicted_fences = 0;
     participant_index.reserve(state.participants.size());
     for (std::size_t i = 0; i < state.participants.size(); ++i) {
       const auto& participant = state.participants[i];
@@ -257,8 +279,9 @@ struct EpochRuntime::Impl {
 
   /// Restores the canonical durable ordering: participants sorted by stable
   /// identifier. Applied before every persistence barrier so the durable image
-  /// is canonical and independent of arrival order.
-  void canonicalize() {
+  /// is canonical and independent of arrival order. The reordering is itself
+  /// undone first, so every other undo action finds the record it changed.
+  void canonicalize(UndoLog& undo) {
     // Fencing and revocation never reorder participants, so the ordering check
     // keeps the per-mutation cost linear instead of O(n log n) on a population
     // that is already canonical.
@@ -268,17 +291,24 @@ struct EpochRuntime::Impl {
                        })) {
       return;
     }
-    std::sort(state.participants.begin(), state.participants.end(),
-              [](const DurableParticipant& lhs, const DurableParticipant& rhs) { return lhs.id < rhs.id; });
-  }
-
-  [[nodiscard]] DurableParticipant* raw_find_participant(const ParticipantId& id) {
-    for (auto& participant : state.participants) {
-      if (participant.id == id) {
-        return &participant;
-      }
+    std::vector<std::size_t> order(state.participants.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::sort(order.begin(), order.end(), [this](std::size_t lhs, std::size_t rhs) {
+      return state.participants[lhs].id < state.participants[rhs].id;
+    });
+    std::vector<DurableParticipant> sorted;
+    sorted.reserve(order.size());
+    for (const std::size_t position : order) {
+      sorted.push_back(std::move(state.participants[position]));
     }
-    return nullptr;
+    state.participants = std::move(sorted);
+    undo.push([this, order = std::move(order)]() {
+      std::vector<DurableParticipant> arrival(order.size());
+      for (std::size_t i = 0; i < order.size(); ++i) {
+        arrival[order[i]] = std::move(state.participants[i]);
+      }
+      state.participants = std::move(arrival);
+    });
   }
 
   [[nodiscard]] DurableParticipant* find_participant(const ParticipantId& id) {
@@ -308,10 +338,10 @@ struct EpochRuntime::Impl {
     const auto it = fence_index.find(boot.to_string());
     if (it != fence_index.end()) {
       for (const std::size_t index : it->second) {
-        if (index >= state.recent_fences.size()) {
+        if (index < evicted_fences || index - evicted_fences >= state.recent_fences.size()) {
           continue;
         }
-        const FenceRecord& record = state.recent_fences[index];
+        const FenceRecord& record = state.recent_fences[index - evicted_fences];
         if (record.participant == participant) {
           lookup.fenced = true;
           lookup.record = &record;
@@ -432,10 +462,54 @@ struct EpochRuntime::Impl {
 
   static void remember_attempt(std::vector<IdempotencyRecord>& table, const Limits& limits,
                                IdempotencyRecord record) {
-    if (table.size() >= limits.max_idempotency_records_per_participant) {
-      table.erase(table.begin());
-    }
+    make_room(table, limits.max_idempotency_records_per_participant);
     table.push_back(std::move(record));
+  }
+
+  // ---- bounded retention -------------------------------------------------
+
+  /// Number of oldest entries that must go before one more fits the bound. It
+  /// exceeds one when the store was written under a larger retention setting.
+  template <typename Record>
+  [[nodiscard]] static std::ptrdiff_t excess_records(const std::vector<Record>& records,
+                                                     std::size_t limit) noexcept {
+    return records.size() >= limit ? static_cast<std::ptrdiff_t>(records.size() - limit + 1) : 0;
+  }
+
+  template <typename Record>
+  static void make_room(std::vector<Record>& records, std::size_t limit) {
+    records.erase(records.begin(), records.begin() + excess_records(records, limit));
+  }
+
+  /// Appends to a bounded list of the durable state, evicting the oldest
+  /// records. The undo puts the evicted records back: the size alone does not
+  /// change when a full list replaces its oldest entry.
+  template <typename Record>
+  void append_retained(UndoLog& undo, std::vector<Record> DurableState::*list, std::size_t limit,
+                       Record record) {
+    std::vector<Record>& records = state.*list;
+    std::vector<Record> evicted(records.begin(), records.begin() + excess_records(records, limit));
+    make_room(records, limit);
+    records.push_back(std::move(record));
+    undo.push([this, list, evicted = std::move(evicted)]() {
+      std::vector<Record>& target = state.*list;
+      target.pop_back();
+      target.insert(target.begin(), evicted.begin(), evicted.end());
+    });
+  }
+
+  void append_fence(UndoLog& undo, FenceRecord record) {
+    const std::string boot = record.boot.to_string();
+    const std::size_t previous_count = state.recent_fences.size();
+    append_retained(undo, &DurableState::recent_fences, options.limits.max_recent_fences, std::move(record));
+    evicted_fences += previous_count + 1 - state.recent_fences.size();
+    fence_index[boot].push_back(evicted_fences + state.recent_fences.size() - 1);
+  }
+
+  /// True when the text can be stored: a record holding anything else could be
+  /// written but never loaded again.
+  [[nodiscard]] bool is_acceptable_text(const BoundedText& text) const noexcept {
+    return BoundedText::is_valid(text.value(), options.limits.max_string_size);
   }
 
   // ---- durability --------------------------------------------------------
@@ -450,13 +524,38 @@ struct EpochRuntime::Impl {
     state.generation = *next;
   }
 
+  /// Starts one transactional mutation.
+  [[nodiscard]] UndoLog begin_mutation() {
+    return UndoLog([this]() { rebuild_indexes(); });
+  }
+
+  /// Registers the restoration of one whole participant record, its retained
+  /// attempts included.
+  void guard_participant(UndoLog& undo, const DurableParticipant& participant) {
+    undo.push([this, previous = participant]() {
+      if (DurableParticipant* target = find_participant(previous.id); target != nullptr) {
+        *target = previous;
+      }
+    });
+  }
+
+  void save_state() {
+    // Another coordinator incarnation may have established a newer epoch over
+    // the same store. The superseded one must not replace that image with its
+    // own, nor issue the same epoch a second time.
+    if (store.highest_persisted_epoch() > durable_epoch) {
+      throw io_failure("a newer coordinator epoch is already durable: this coordinator is superseded");
+    }
+    store.save(state);
+    durable_epoch = state.current_epoch;
+  }
+
   void persist(UndoLog& undo) {
-    canonicalize();
     try {
-      store.save(state);
+      canonicalize(undo);
+      save_state();
     } catch (...) {
       undo.rollback();
-      rebuild_indexes();
       throw;
     }
     rebuild_indexes();
@@ -467,8 +566,8 @@ struct EpochRuntime::Impl {
 
   void establish_epoch(const CoordinatorBootId& boot, EpochTransitionCause cause,
                        bool invalidate_live_authority) {
-    UndoLog undo;
-    mutate_epoch(undo, boot, cause, invalidate_live_authority);
+    UndoLog undo = begin_mutation();
+    mutate_epoch(undo, boot, cause, options.provenance, invalidate_live_authority);
     persist(undo);
   }
 
@@ -476,12 +575,11 @@ struct EpochRuntime::Impl {
   /// barrier so that the new epoch and the record of the request that caused it
   /// become durable together.
   void mutate_epoch(UndoLog& undo, const CoordinatorBootId& boot, EpochTransitionCause cause,
-                    bool invalidate_live_authority) {
+                    const BoundedText& provenance, bool invalidate_live_authority) {
     const CoordinatorEpoch previous_epoch = state.current_epoch;
     const CoordinatorBootId previous_boot = state.coordinator_boot;
     const EpochGeneration previous_generation = state.generation;
     std::vector<DurableParticipant> previous_participants = state.participants;
-    const std::size_t previous_transition_count = state.transitions.size();
 
     const auto next = state.current_epoch.next();
     if (!next.has_value()) {
@@ -489,13 +587,11 @@ struct EpochRuntime::Impl {
     }
 
     undo.push([this, previous_epoch, previous_boot, previous_generation,
-               previous_participants = std::move(previous_participants),
-               previous_transition_count]() mutable {
+               previous_participants = std::move(previous_participants)]() mutable {
       state.current_epoch = previous_epoch;
       state.coordinator_boot = previous_boot;
       state.generation = previous_generation;
       state.participants = std::move(previous_participants);
-      state.transitions.resize(previous_transition_count);
     });
 
     state.current_epoch = *next;
@@ -525,11 +621,9 @@ struct EpochRuntime::Impl {
     transition.cause = cause;
     transition.coordinator_boot = boot;
     transition.generation = state.generation;
-    transition.provenance = options.provenance;
-    if (state.transitions.size() >= options.limits.max_transition_history) {
-      state.transitions.erase(state.transitions.begin());
-    }
-    state.transitions.push_back(std::move(transition));
+    transition.provenance = provenance;
+    append_retained(undo, &DurableState::transitions, options.limits.max_transition_history,
+                    std::move(transition));
   }
 
   // ---- fencing -----------------------------------------------------------
@@ -593,19 +687,15 @@ struct EpochRuntime::Impl {
       if (!generation.has_value()) {
         throw overflow("fencing generation counter is exhausted");
       }
-      const FencingGeneration previous_participant_generation = participant->fence_generation;
       const FencingGeneration previous_floor = state.fence_floor;
-      const std::size_t previous_fence_count = state.recent_fences.size();
-      undo.push([this, previous_participant_generation, previous_floor, previous_fence_count,
-                 participant_id]() {
-        state.fence_floor = previous_floor;
-        state.recent_fences.resize(previous_fence_count);
-        if (DurableParticipant* target = raw_find_participant(participant_id); target != nullptr) {
-          target->fence_generation = previous_participant_generation;
-        }
-      });
+      undo.push([this, previous_floor]() { state.fence_floor = previous_floor; });
+      guard_participant(undo, *participant);
       state.fence_floor = *generation;
       participant->fence_generation = *generation;
+      // The participant's own ring keeps this fence effective when the fences
+      // of other participants push its record out of the shared history.
+      make_room(participant->fenced_boots, options.limits.max_fenced_boots_per_participant);
+      participant->fenced_boots.push_back(boot);
       FenceRecord record;
       record.boot = boot;
       record.participant = participant_id;
@@ -614,7 +704,7 @@ struct EpochRuntime::Impl {
       record.epoch = state.current_epoch;
       record.incarnation = IncarnationSequence(0);
       record.note = note;
-      state.recent_fences.push_back(record);
+      append_fence(undo, std::move(record));
       bump_generation(undo);
       mutated = true;
       result.outcome = FenceOutcome::Fenced;
@@ -627,34 +717,9 @@ struct EpochRuntime::Impl {
     }
 
     const IncarnationSequence incarnation = *sequence;
-    const FencingGeneration previous_participant_generation = participant->fence_generation;
     const FencingGeneration previous_floor = state.fence_floor;
-    const IncarnationSequence previous_incarnation_floor = participant->incarnation_floor;
-    const bool previous_had_active = participant->has_active_boot;
-    const WorkerBootId previous_active_boot = participant->active_boot;
-    const IncarnationSequence previous_active_incarnation = participant->active_incarnation;
-    const std::vector<ActiveIncarnation> previous_extra = participant->extra_incarnations;
-    const std::vector<WorkerBootId> previous_fenced_boots = participant->fenced_boots;
-    const std::size_t previous_fence_count = state.recent_fences.size();
-    const std::size_t previous_active_workers = active_workers;
-
-    undo.push([this, participant_id, previous_participant_generation, previous_floor,
-               previous_incarnation_floor, previous_had_active, previous_active_boot,
-               previous_active_incarnation, previous_extra, previous_fenced_boots,
-               previous_fence_count, previous_active_workers]() {
-      state.fence_floor = previous_floor;
-      state.recent_fences.resize(previous_fence_count);
-      active_workers = previous_active_workers;
-      if (DurableParticipant* target = raw_find_participant(participant_id); target != nullptr) {
-        target->fence_generation = previous_participant_generation;
-        target->incarnation_floor = previous_incarnation_floor;
-        target->has_active_boot = previous_had_active;
-        target->active_boot = previous_active_boot;
-        target->active_incarnation = previous_active_incarnation;
-        target->extra_incarnations = previous_extra;
-        target->fenced_boots = previous_fenced_boots;
-      }
-    });
+    undo.push([this, previous_floor]() { state.fence_floor = previous_floor; });
+    guard_participant(undo, *participant);
 
     // Remove the incarnation from the live set.
     if (participant->has_active_boot && participant->active_boot == boot) {
@@ -670,7 +735,7 @@ struct EpochRuntime::Impl {
     } else {
       participant->extra_incarnations.erase(
           std::remove_if(participant->extra_incarnations.begin(), participant->extra_incarnations.end(),
-                         [&boot](const ActiveIncarnation& incarnation) { return incarnation.boot == boot; }),
+                         [&boot](const ActiveIncarnation& extra) { return extra.boot == boot; }),
           participant->extra_incarnations.end());
     }
     active_workers -= 1;
@@ -686,13 +751,11 @@ struct EpochRuntime::Impl {
     state.fence_floor = *generation;
     participant->fence_generation = *generation;
 
-    if (participant->fenced_boots.size() >= options.limits.max_fenced_boots_per_participant) {
-      // Bounded retention. Pruning never resurrects authority: the incarnation
-      // allocator is monotonic, so the pruned boot's incarnation sequence is
-      // never reissued, and the fencing floor below proves the pruned
-      // incarnation can never be current again.
-      participant->fenced_boots.erase(participant->fenced_boots.begin());
-    }
+    // Bounded retention. Pruning never resurrects authority: the incarnation
+    // allocator is monotonic, so the pruned boot's incarnation sequence is
+    // never reissued, and the fencing floor below proves the pruned
+    // incarnation can never be current again.
+    make_room(participant->fenced_boots, options.limits.max_fenced_boots_per_participant);
     participant->fenced_boots.push_back(boot);
 
     FenceRecord record;
@@ -703,10 +766,7 @@ struct EpochRuntime::Impl {
     record.epoch = state.current_epoch;
     record.incarnation = incarnation;
     record.note = note;
-    if (state.recent_fences.size() >= options.limits.max_recent_fences) {
-      state.recent_fences.erase(state.recent_fences.begin());
-    }
-    state.recent_fences.push_back(std::move(record));
+    append_fence(undo, std::move(record));
 
     bump_generation(undo);
     mutated = true;
@@ -743,13 +803,19 @@ struct EpochRuntime::Impl {
                                .with("reason", "participant identifier is empty");
       return result;
     }
+    if (!ParticipantId::parse(request.participant.value()).has_value()) {
+      result.outcome = RegistrationOutcome::MalformedRequest;
+      result.explanation = Explanation(ExplanationCode::MalformedRequest)
+                               .with("reason", "participant identifier is malformed");
+      return result;
+    }
     if (request.boot.is_nil()) {
       result.outcome = RegistrationOutcome::MalformedRequest;
       result.explanation = Explanation(ExplanationCode::MalformedRequest)
                                .with("reason", "worker boot identifier is nil");
       return result;
     }
-    if (!BoundedText::is_valid(request.provenance.value(), options.limits.max_string_size)) {
+    if (!is_acceptable_text(request.provenance)) {
       result.outcome = RegistrationOutcome::MalformedRequest;
       result.explanation = Explanation(ExplanationCode::MalformedRequest)
                                .with("reason", "provenance text exceeds the configured bound");
@@ -761,26 +827,11 @@ struct EpochRuntime::Impl {
                                .with("reason", "registration binds no authority scope");
       return result;
     }
-    if (request.scopes.size() > options.limits.max_scopes_per_grant) {
-      result.outcome = RegistrationOutcome::ResourceLimit;
-      result.explanation = Explanation(ExplanationCode::ResourceLimitReached)
-                               .with("limit", "max_scopes_per_grant")
-                               .with("requested", std::to_string(request.scopes.size()));
-      return result;
-    }
-    if (request.policy == IncarnationPolicy::MultiIncarnation && !options.allow_multi_incarnation) {
-      result.outcome = RegistrationOutcome::UnauthorizedScope;
-      result.explanation = Explanation(ExplanationCode::ScopeMissing)
-                               .with("reason", "multi-incarnation participation is not enabled")
-                               .with("policy", std::string(to_string(request.policy)));
-      return result;
-    }
     for (const auto& scope : request.scopes.scopes()) {
-      if (!options.registrable_scope_kinds[static_cast<std::size_t>(scope.kind())]) {
-        result.outcome = RegistrationOutcome::UnauthorizedScope;
-        result.explanation = Explanation(ExplanationCode::ScopeMissing)
-                                 .with("scope", scope.to_string())
-                                 .with("reason", "scope kind is not registrable by participants");
+      if (scope.subject().empty()) {
+        result.outcome = RegistrationOutcome::MalformedRequest;
+        result.explanation = Explanation(ExplanationCode::MalformedRequest)
+                                 .with("reason", "authority scope has no subject");
         return result;
       }
     }
@@ -828,6 +879,18 @@ struct EpochRuntime::Impl {
                                    .with("reason", "attempt identifier reused with a different payload");
           return result;
         }
+        const auto current = find_incarnation(*participant, request.boot);
+        if (!current.has_value() || current->value() != previous->auxiliary_high) {
+          // The retry is recognised, but the incarnation it registered did not
+          // survive an epoch advancement. Reporting REGISTERED under the current
+          // epoch would present old authority as new authority.
+          result.outcome = RegistrationOutcome::RevalidationRequired;
+          result.explanation = Explanation(ExplanationCode::RevalidationRequired)
+                                   .with("attempt", request.attempt.to_string())
+                                   .with("reason", "the incarnation this attempt registered is no longer current");
+          return result;
+        }
+        ++participant->replay_hits;
         result.outcome = static_cast<RegistrationOutcome>(previous->outcome);
         result.registration_generation = RegistrationGeneration(previous->auxiliary);
         if (previous->auxiliary_high != 0) {
@@ -850,6 +913,28 @@ struct EpochRuntime::Impl {
                                  .with("current", participant->registration_generation.to_string());
         return result;
       }
+    }
+
+    // Incarnation policy and conflict resolution. Nothing is changed here: the
+    // incumbent falls only once the new incarnation is certain to be accepted.
+    if (request.policy == IncarnationPolicy::MultiIncarnation && !options.allow_multi_incarnation) {
+      result.outcome = RegistrationOutcome::UnauthorizedScope;
+      result.explanation = Explanation(ExplanationCode::ScopeMissing)
+                               .with("reason", "multi-incarnation participation is not enabled")
+                               .with("policy", std::string(to_string(request.policy)));
+      return result;
+    }
+    for (const auto& scope : request.scopes.scopes()) {
+      if (!options.registrable_scope_kinds[static_cast<std::size_t>(scope.kind())]) {
+        result.outcome = RegistrationOutcome::UnauthorizedScope;
+        result.explanation = Explanation(ExplanationCode::ScopeMissing)
+                                 .with("scope", scope.to_string())
+                                 .with("reason", "scope kind is not registrable by participants");
+        return result;
+      }
+    }
+    std::optional<WorkerBootId> replaced;
+    if (participant != nullptr) {
       if (participant->policy != request.policy) {
         result.outcome = RegistrationOutcome::ConflictingIncarnation;
         result.explanation = Explanation(ExplanationCode::IncarnationConflict)
@@ -880,37 +965,58 @@ struct EpochRuntime::Impl {
                                    .with("policy", std::string(to_string(options.replacement_policy)));
           return result;
         }
-        const WorkerBootId incumbent = participant->has_active_boot
-                                           ? participant->active_boot
-                                           : participant->extra_incarnations.front().boot;
-        FenceResult fence = record_fence(request.participant, incumbent, FenceReason::Reincarnation,
-                                         BoundedText{}, false, undo, mutated);
-        if (fence.outcome != FenceOutcome::Fenced && fence.outcome != FenceOutcome::AlreadyFenced) {
-          result.outcome = RegistrationOutcome::ConflictingIncarnation;
-          result.explanation = Explanation(ExplanationCode::IncarnationConflict)
-                                   .with("reason", "incumbent could not be fenced atomically")
-                                   .with("fence_outcome", std::string(to_string(fence.outcome)));
-          return result;
-        }
-        participant = find_participant(request.participant);
-        if (participant == nullptr) {
-          throw invariant("participant disappeared while replacing an incumbent incarnation");
-        }
+        replaced = participant->has_active_boot ? participant->active_boot
+                                                : participant->extra_incarnations.front().boot;
       }
-    } else if (state.participants.size() >= options.limits.max_participants) {
+    }
+    if (const auto held = boot_index.find(request.boot.to_string());
+        held != boot_index.end() && held->second < state.participants.size()) {
+      const DurableParticipant& holder = state.participants[held->second];
+      if (holder.id != request.participant && find_incarnation(holder, request.boot).has_value()) {
+        result.outcome = RegistrationOutcome::ConflictingIncarnation;
+        result.explanation = Explanation(ExplanationCode::IncarnationConflict)
+                                 .with("reason", "this worker boot is a current incarnation of another participant")
+                                 .with("boot", request.boot.to_string());
+        return result;
+      }
+    }
+
+    if (request.scopes.size() > options.limits.max_scopes_per_grant) {
+      result.outcome = RegistrationOutcome::ResourceLimit;
+      result.explanation = Explanation(ExplanationCode::ResourceLimitReached)
+                               .with("limit", "max_scopes_per_grant")
+                               .with("requested", std::to_string(request.scopes.size()));
+      return result;
+    }
+    if (participant == nullptr && state.participants.size() >= options.limits.max_participants) {
       result.outcome = RegistrationOutcome::ResourceLimit;
       result.explanation = Explanation(ExplanationCode::ResourceLimitReached)
                                .with("limit", "max_participants")
                                .with("current", std::to_string(state.participants.size()));
       return result;
     }
-
-    if (active_workers >= options.limits.max_active_workers) {
+    if (active_workers - (replaced.has_value() ? 1u : 0u) >= options.limits.max_active_workers) {
       result.outcome = RegistrationOutcome::ResourceLimit;
       result.explanation = Explanation(ExplanationCode::ResourceLimitReached)
                                .with("limit", "max_active_workers")
                                .with("current", std::to_string(active_workers));
       return result;
+    }
+
+    if (replaced.has_value()) {
+      FenceResult fence = record_fence(request.participant, *replaced, FenceReason::Reincarnation,
+                                       BoundedText{}, false, undo, mutated);
+      if (fence.outcome != FenceOutcome::Fenced) {
+        result.outcome = RegistrationOutcome::ConflictingIncarnation;
+        result.explanation = Explanation(ExplanationCode::IncarnationConflict)
+                                 .with("reason", "incumbent could not be fenced atomically")
+                                 .with("fence_outcome", std::string(to_string(fence.outcome)));
+        return result;
+      }
+      participant = find_participant(request.participant);
+      if (participant == nullptr) {
+        throw invariant("participant disappeared while replacing an incumbent incarnation");
+      }
     }
 
     const bool creating = participant == nullptr;
@@ -928,17 +1034,7 @@ struct EpochRuntime::Impl {
       undo.push([this]() { state.participants.pop_back(); });
       participant = &state.participants[index];
     } else {
-      // The undo restores by durable identity rather than by vector position:
-      // the persistence barrier canonicalises participant ordering before it
-      // attempts the durable write, so a positional restore could otherwise
-      // rewrite the wrong record.
-      DurableParticipant previous = *participant;
-      undo.push([this, previous = std::move(previous), id = request.participant]() {
-        if (DurableParticipant* target = raw_find_participant(id); target != nullptr) {
-          *target = previous;
-        }
-      });
-      participant = &state.participants[participant_index[request.participant.value()]];
+      guard_participant(undo, *participant);
     }
 
     const auto registration_generation = state.registration_floor.next();
@@ -1017,6 +1113,16 @@ struct EpochRuntime::Impl {
       return result;
     }
 
+    if (request.token.epoch != state.current_epoch) {
+      result.code = AuthorityValidationCode::StaleEpoch;
+      result.currentness = AuthorityCurrentness::StaleEpoch;
+      result.replaced_by_epoch = state.current_epoch;
+      result.explanation = Explanation(ExplanationCode::EpochStale)
+                               .with("token_epoch", request.token.epoch.to_string())
+                               .with("current_epoch", state.current_epoch.to_string());
+      return result;
+    }
+
     if (request.grant.has_value()) {
       const auto it = grant_index.find(request.grant->to_string());
       if (it == grant_index.end() || it->second >= state.grants.size()) {
@@ -1037,6 +1143,21 @@ struct EpochRuntime::Impl {
                                  .with("current_epoch", state.current_epoch.to_string());
         return result;
       }
+      const DurableParticipant* owner = find_participant(request.token.participant);
+      if (owner == nullptr) {
+        result.code = AuthorityValidationCode::UnknownParticipant;
+        result.currentness = AuthorityCurrentness::Unknown;
+        result.explanation = Explanation(ExplanationCode::ParticipantUnknown)
+                                 .with("participant", request.token.participant.to_string());
+        return result;
+      }
+      if (owner->retired) {
+        result.code = AuthorityValidationCode::Retired;
+        result.currentness = AuthorityCurrentness::Retired;
+        result.explanation = Explanation(ExplanationCode::ParticipantRetired)
+                                 .with("participant", owner->id.to_string());
+        return result;
+      }
       if (grant.revoked) {
         result.code = AuthorityValidationCode::Revoked;
         result.currentness = AuthorityCurrentness::Revoked;
@@ -1045,21 +1166,20 @@ struct EpochRuntime::Impl {
                                  .with("revoked_at_epoch", grant.revoked_at_epoch.to_string());
         return result;
       }
-      if (grant.boot != request.token.boot) {
+      // A grant binds one participant, one boot and one incarnation sequence. A
+      // boot whose pruned fence let it register again is a new incarnation and
+      // inherits none of the grants of the old one.
+      if (grant.participant != request.token.participant || grant.boot != request.token.boot ||
+          grant.incarnation != request.token.incarnation) {
         result.code = AuthorityValidationCode::StaleWorkerBoot;
         result.currentness = AuthorityCurrentness::Fenced;
-        result.superseded_by = grant.boot;
+        if (grant.participant == request.token.participant && grant.boot != request.token.boot) {
+          result.superseded_by = grant.boot;
+        }
         result.explanation = Explanation(ExplanationCode::WorkerBootSuperseded)
                                  .with("token_boot", request.token.boot.to_string())
-                                 .with("grant_boot", grant.boot.to_string());
-        return result;
-      }
-      const DurableParticipant* owner = find_participant(grant.participant);
-      if (owner == nullptr) {
-        result.code = AuthorityValidationCode::UnknownParticipant;
-        result.currentness = AuthorityCurrentness::Unknown;
-        result.explanation = Explanation(ExplanationCode::ParticipantUnknown)
-                                 .with("participant", grant.participant.to_string());
+                                 .with("grant_boot", grant.boot.to_string())
+                                 .with("reason", "the grant is bound to a different incarnation");
         return result;
       }
       const IncarnationEvaluation evaluation =
@@ -1076,6 +1196,14 @@ struct EpochRuntime::Impl {
       }
       result.incarnation = evaluation.incarnation;
       result.registration_generation = owner->registration_generation;
+      if (!grant_is_live(grant)) {
+        result.code = AuthorityValidationCode::StaleWorkerBoot;
+        result.currentness = AuthorityCurrentness::Fenced;
+        result.explanation = Explanation(ExplanationCode::DelegationRejected)
+                                 .with("grant", grant.id.to_string())
+                                 .with("reason", "the delegating incarnation is not current");
+        return result;
+      }
       if (!grant.scopes.contains(request.scope)) {
         result.code = AuthorityValidationCode::UnauthorizedScope;
         result.currentness = AuthorityCurrentness::Current;
@@ -1084,8 +1212,7 @@ struct EpochRuntime::Impl {
                                  .with("grant", grant.id.to_string());
         return result;
       }
-      if (grant.generation != GrantGeneration(owner->registration_generation.value()) &&
-          request.expected_generation.has_value() &&
+      if (request.expected_generation.has_value() &&
           *request.expected_generation != owner->registration_generation) {
         result.code = AuthorityValidationCode::RevalidationRequired;
         result.currentness = AuthorityCurrentness::RevalidationRequired;
@@ -1100,16 +1227,6 @@ struct EpochRuntime::Impl {
                                .with("grant", grant.id.to_string())
                                .with("epoch", state.current_epoch.to_string())
                                .with("scope", request.scope.to_string());
-      return result;
-    }
-
-    if (request.token.epoch != state.current_epoch) {
-      result.code = AuthorityValidationCode::StaleEpoch;
-      result.currentness = AuthorityCurrentness::StaleEpoch;
-      result.replaced_by_epoch = state.current_epoch;
-      result.explanation = Explanation(ExplanationCode::EpochStale)
-                               .with("token_epoch", request.token.epoch.to_string())
-                               .with("current_epoch", state.current_epoch.to_string());
       return result;
     }
 
@@ -1267,7 +1384,7 @@ struct EpochRuntime::Impl {
     out.transition_history_count = state.transitions.size();
     std::size_t live = 0;
     for (const auto& grant : state.grants) {
-      if (!grant.revoked) {
+      if (grant_is_live(grant)) {
         ++live;
       }
     }
@@ -1276,6 +1393,50 @@ struct EpochRuntime::Impl {
   }
 
   // ---- grants ------------------------------------------------------------
+
+  /// True while the grant and every grant it derives from is unrevoked, bound to
+  /// the current epoch and held by a current incarnation. Delegated authority
+  /// does not outlive the authority it was delegated from.
+  [[nodiscard]] bool grant_is_live(const AuthorityGrant& grant) const {
+    const AuthorityGrant* link = &grant;
+    for (std::size_t depth = 0; depth < state.grants.size(); ++depth) {
+      if (link->revoked || link->epoch != state.current_epoch) {
+        return false;
+      }
+      const DurableParticipant* holder = find_participant(link->participant);
+      if (holder == nullptr || holder->retired) {
+        return false;
+      }
+      const auto current = find_incarnation(*holder, link->boot);
+      if (!current.has_value() || *current != link->incarnation) {
+        return false;
+      }
+      if (!link->parent.has_value()) {
+        return true;
+      }
+      const auto parent = grant_index.find(link->parent->to_string());
+      if (parent == grant_index.end() || parent->second >= state.grants.size()) {
+        return false;
+      }
+      link = &state.grants[parent->second];
+    }
+    return false;
+  }
+
+  /// Drops the records of grants that can never confer authority again. What
+  /// derives from a dead grant is dead as well, so no remaining grant loses its
+  /// parent.
+  void prune_dead_grants(UndoLog& undo) {
+    std::vector<AuthorityGrant> live;
+    for (const auto& grant : state.grants) {
+      if (grant_is_live(grant)) {
+        live.push_back(grant);
+      }
+    }
+    undo.push([this, previous = std::move(state.grants)]() mutable { state.grants = std::move(previous); });
+    state.grants = std::move(live);
+    rebuild_indexes();
+  }
 
   [[nodiscard]] GrantResult apply_grant(const GrantAuthorityRequest& request, UndoLog& undo,
                                         bool& mutated) {
@@ -1293,6 +1454,12 @@ struct EpochRuntime::Impl {
       result.outcome = GrantOutcome::MalformedRequest;
       result.explanation = Explanation(ExplanationCode::MalformedRequest)
                                .with("reason", "grant binds no authority scope");
+      return result;
+    }
+    if (!is_acceptable_text(request.provenance)) {
+      result.outcome = GrantOutcome::MalformedRequest;
+      result.explanation = Explanation(ExplanationCode::MalformedRequest)
+                               .with("reason", "provenance text exceeds the configured bound");
       return result;
     }
     if (request.scopes.size() > options.limits.max_scopes_per_grant) {
@@ -1342,6 +1509,7 @@ struct EpochRuntime::Impl {
                                  .with("attempt", request.attempt.to_string());
         return result;
       }
+      ++participant->replay_hits;
       result.outcome = static_cast<GrantOutcome>(previous->outcome);
       result.grant = AuthorityGrantId::from_bytes(previous->auxiliary_id);
       result.generation = GrantGeneration(previous->auxiliary);
@@ -1352,7 +1520,7 @@ struct EpochRuntime::Impl {
       return result;
     }
 
-    const AuthorityGrant* parent = nullptr;
+    std::optional<WorkerBootId> delegator_boot;
     if (request.parent.has_value()) {
       const auto it = grant_index.find(request.parent->to_string());
       if (it == grant_index.end() || it->second >= state.grants.size()) {
@@ -1362,7 +1530,7 @@ struct EpochRuntime::Impl {
                                  .with("parent", request.parent->to_string());
         return result;
       }
-      parent = &state.grants[it->second];
+      const AuthorityGrant* parent = &state.grants[it->second];
       if (parent->revoked || parent->epoch != state.current_epoch) {
         result.outcome = GrantOutcome::DelegationRejected;
         result.explanation = Explanation(ExplanationCode::DelegationRejected)
@@ -1387,6 +1555,13 @@ struct EpochRuntime::Impl {
                                  .with("delegator", parent->participant.to_string());
         return result;
       }
+      if (!grant_is_live(*parent)) {
+        result.outcome = GrantOutcome::DelegationRejected;
+        result.explanation = Explanation(ExplanationCode::DelegationRejected)
+                                 .with("reason", "parent grant derives from authority that is not current")
+                                 .with("parent", parent->id.to_string());
+        return result;
+      }
       // Delegated scope may never exceed parent scope.
       if (!parent->scopes.contains_all(request.scopes)) {
         result.outcome = GrantOutcome::DelegationRejected;
@@ -1396,13 +1571,21 @@ struct EpochRuntime::Impl {
                                  .with("requested", request.scopes.to_string());
         return result;
       }
+      delegator_boot = parent->boot;
     }
 
     if (state.grants.size() >= options.limits.max_authority_grants) {
-      result.outcome = GrantOutcome::ResourceLimit;
-      result.explanation = Explanation(ExplanationCode::ResourceLimitReached)
-                               .with("limit", "max_authority_grants");
-      return result;
+      // The bound is one on live grants. Revoked, stale and fenced ones are kept
+      // for their exact rejection reason only while there is room for them.
+      const auto live = std::count_if(state.grants.begin(), state.grants.end(),
+                                      [this](const AuthorityGrant& held) { return grant_is_live(held); });
+      if (static_cast<std::size_t>(live) >= options.limits.max_authority_grants) {
+        result.outcome = GrantOutcome::ResourceLimit;
+        result.explanation = Explanation(ExplanationCode::ResourceLimitReached)
+                                 .with("limit", "max_authority_grants");
+        return result;
+      }
+      prune_dead_grants(undo);
     }
 
     AuthorityGrant grant;
@@ -1413,9 +1596,7 @@ struct EpochRuntime::Impl {
     grant.incarnation = request.incarnation;
     grant.scopes = request.scopes;
     grant.parent = request.parent;
-    if (parent != nullptr) {
-      grant.delegator_boot = parent->boot;
-    }
+    grant.delegator_boot = delegator_boot;
     grant.provenance = request.provenance;
 
     const std::size_t index = state.grants.size();
@@ -1436,6 +1617,7 @@ struct EpochRuntime::Impl {
     record.outcome = static_cast<std::uint16_t>(GrantOutcome::Granted);
     record.auxiliary = state.grants[index].generation.value();
     record.auxiliary_id = state.grants[index].id.bytes();
+    guard_participant(undo, *participant);
     remember_attempt(participant->idempotency, options.limits, std::move(record));
     mutated = true;
 
@@ -1459,6 +1641,12 @@ struct EpochRuntime::Impl {
       result.outcome = RevokeOutcome::MalformedRequest;
       result.explanation = Explanation(ExplanationCode::MalformedRequest)
                                .with("reason", "revocation request is structurally invalid");
+      return result;
+    }
+    if (!is_acceptable_text(request.note)) {
+      result.outcome = RevokeOutcome::MalformedRequest;
+      result.explanation = Explanation(ExplanationCode::MalformedRequest)
+                               .with("reason", "note text exceeds the configured bound");
       return result;
     }
     if (request.expected_epoch != state.current_epoch) {
@@ -1506,106 +1694,59 @@ struct EpochRuntime::Impl {
       return result;
     }
 
-    const std::size_t previous_revoked_count = revoked_grant_count();
+    const std::size_t root = it->second;
     const GrantGeneration previous_grant_generation = grant.generation;
-    const CoordinatorEpoch previous_revoked_at = grant.revoked_at_epoch;
-    const std::string grant_key = grant.id.to_string();
-    const std::size_t previous_control_attempts = state.control_attempts.size();
-    undo.push([this, grant_key, previous_grant_generation, previous_revoked_at, previous_revoked_count,
-               previous_control_attempts]() {
-      state.control_attempts.resize(previous_control_attempts);
-      restore_revocations(grant_key, previous_revoked_count);
-      const auto index = grant_index.find(grant_key);
-      if (index != grant_index.end() && index->second < state.grants.size()) {
-        state.grants[index->second].generation = previous_grant_generation;
-        state.grants[index->second].revoked_at_epoch = previous_revoked_at;
-      }
-    });
-
-    std::vector<AuthorityGrantId> pending;
-    pending.push_back(grant.id);
-    std::size_t revoked = 0;
+    std::vector<std::size_t> revoked_now;
+    std::vector<std::size_t> pending;
+    pending.push_back(root);
     while (!pending.empty()) {
-      const AuthorityGrantId current = pending.back();
+      const std::size_t position = pending.back();
       pending.pop_back();
-      const auto current_it = grant_index.find(current.to_string());
-      if (current_it == grant_index.end() || current_it->second >= state.grants.size()) {
+      AuthorityGrant& target = state.grants[position];
+      if (target.revoked) {
         continue;
       }
-      AuthorityGrant& target = state.grants[current_it->second];
-      if (target.revoked && current != grant.id) {
-        continue;
-      }
-      if (!target.revoked) {
-        target.revoked = true;
-        target.revoked_at_epoch = state.current_epoch;
-        ++revoked;
-      }
-      const auto children = grant_children.find(current.to_string());
+      target.revoked = true;
+      target.revoked_at_epoch = state.current_epoch;
+      revoked_now.push_back(position);
+      const auto children = grant_children.find(target.id.to_string());
       if (children != grant_children.end()) {
-        for (const std::size_t child : children->second) {
-          pending.push_back(state.grants[child].id);
-        }
+        pending.insert(pending.end(), children->second.begin(), children->second.end());
       }
     }
+    const std::size_t derived = revoked_now.size() - 1;
+    // Only what this operation revoked is taken back: a derived grant that was
+    // revoked on its own before stays revoked.
+    undo.push([this, revoked_now = std::move(revoked_now), root, previous_grant_generation]() {
+      for (const std::size_t position : revoked_now) {
+        state.grants[position].revoked = false;
+        state.grants[position].revoked_at_epoch = CoordinatorEpoch(0);
+      }
+      state.grants[root].generation = previous_grant_generation;
+    });
 
     bump_generation(undo);
-    state.grants[it->second].generation = GrantGeneration(state.generation.value());
+    state.grants[root].generation = GrantGeneration(state.generation.value());
 
     IdempotencyRecord record;
     record.attempt = request.attempt;
     record.operation = OperationKind::RevokeAuthority;
     record.semantic = digest;
     record.outcome = static_cast<std::uint16_t>(RevokeOutcome::Revoked);
-    record.auxiliary = state.grants[it->second].generation.value();
-    record.auxiliary_high = revoked > 0 ? revoked - 1 : 0;
-    remember_attempt(state.control_attempts, options.limits, std::move(record));
+    record.auxiliary = state.grants[root].generation.value();
+    record.auxiliary_high = derived;
+    append_retained(undo, &DurableState::control_attempts,
+                    options.limits.max_idempotency_records_per_participant, std::move(record));
     mutated = true;
 
     result.outcome = RevokeOutcome::Revoked;
-    result.generation = state.grants[it->second].generation;
-    result.derived_grants_revoked = revoked > 0 ? revoked - 1 : 0;
+    result.generation = state.grants[root].generation;
+    result.derived_grants_revoked = derived;
     result.explanation = Explanation(ExplanationCode::GrantRevoked)
                              .with("grant", request.grant.to_string())
                              .with("reason", std::string(to_string(request.reason)))
                              .with("derived_grants_revoked", std::to_string(result.derived_grants_revoked));
     return result;
-  }
-
-  [[nodiscard]] std::size_t revoked_grant_count() const {
-    std::size_t count = 0;
-    for (const auto& grant : state.grants) {
-      if (grant.revoked) {
-        ++count;
-      }
-    }
-    return count;
-  }
-
-  /// Restores the revoked flags of the grants that are currently revoked.
-  /// Because revocation is monotonic (a grant is never un-revoked inside a
-  /// single operation) the undo is expressed as "revive every grant that this
-  /// operation could have touched", which is exactly the sub-graph rooted at
-  /// the target grant.
-  void restore_revocations(const std::string& root, std::size_t /*previous_revoked_count*/) {
-    std::vector<std::string> pending;
-    pending.push_back(root);
-    while (!pending.empty()) {
-      const std::string current = pending.back();
-      pending.pop_back();
-      const auto it = grant_index.find(current);
-      if (it == grant_index.end() || it->second >= state.grants.size()) {
-        continue;
-      }
-      state.grants[it->second].revoked = false;
-      state.grants[it->second].revoked_at_epoch = CoordinatorEpoch(0);
-      const auto children = grant_children.find(current);
-      if (children != grant_children.end()) {
-        for (const std::size_t child : children->second) {
-          pending.push_back(state.grants[child].id.to_string());
-        }
-      }
-    }
   }
 
   // ---- retirement --------------------------------------------------------
@@ -1619,6 +1760,12 @@ struct EpochRuntime::Impl {
       result.outcome = RetireOutcome::MalformedRequest;
       result.explanation = Explanation(ExplanationCode::MalformedRequest)
                                .with("reason", "retirement request is structurally invalid");
+      return result;
+    }
+    if (!is_acceptable_text(request.note)) {
+      result.outcome = RetireOutcome::MalformedRequest;
+      result.explanation = Explanation(ExplanationCode::MalformedRequest)
+                               .with("reason", "note text exceeds the configured bound");
       return result;
     }
     if (request.expected_epoch != state.current_epoch) {
@@ -1646,6 +1793,7 @@ struct EpochRuntime::Impl {
                                  .with("attempt", request.attempt.to_string());
         return result;
       }
+      ++participant->replay_hits;
       result.outcome = static_cast<RetireOutcome>(previous->outcome);
       result.incarnations_fenced = static_cast<std::size_t>(previous->auxiliary);
       result.explanation = Explanation(ExplanationCode::RegistrationIdempotentReplay)
@@ -1681,17 +1829,7 @@ struct EpochRuntime::Impl {
       }
     }
 
-    const IncarnationSequence previous_floor = participant->incarnation_floor;
-    const bool previous_retired = participant->retired;
-    const bool previous_revalidation = participant->revalidation_required;
-    undo.push([this, id = request.participant, previous_floor, previous_retired,
-               previous_revalidation]() {
-      if (DurableParticipant* target = raw_find_participant(id); target != nullptr) {
-        target->incarnation_floor = previous_floor;
-        target->retired = previous_retired;
-        target->revalidation_required = previous_revalidation;
-      }
-    });
+    guard_participant(undo, *participant);
 
     // Close the incarnation allocator: every sequence this participant could
     // ever have issued is now at or below the fencing floor. The record itself
@@ -1726,13 +1864,45 @@ struct EpochRuntime::Impl {
 
   // ---- sessions ----------------------------------------------------------
 
+  void remember_session(const SessionBinding& binding) {
+    session_index[binding.id.to_string()] = binding;
+    boot_session_index[binding.boot.to_string()] = binding.id.to_string();
+  }
+
   void erase_session(const SessionId& session) {
     const auto it = session_index.find(session.to_string());
     if (it == session_index.end()) {
       return;
     }
-    boot_session_index.erase(it->second.boot.to_string());
+    // The boot may meanwhile be represented by the session of a later
+    // incarnation, whose binding must survive the end of this stale one.
+    const auto holder = boot_session_index.find(it->second.boot.to_string());
+    if (holder != boot_session_index.end() && holder->second == it->first) {
+      boot_session_index.erase(holder);
+    }
     session_index.erase(it);
+  }
+
+  /// True while the exact incarnation the session was bound to is current.
+  [[nodiscard]] bool is_session_current(const SessionBinding& binding) const {
+    const DurableParticipant* participant = find_participant(binding.participant);
+    if (participant == nullptr || binding.epoch != state.current_epoch) {
+      return false;
+    }
+    const auto current = find_incarnation(*participant, binding.boot);
+    return current.has_value() && *current == binding.incarnation;
+  }
+
+  void drop_stale_sessions() {
+    std::vector<SessionId> stale;
+    for (const auto& entry : session_index) {
+      if (!is_session_current(entry.second)) {
+        stale.push_back(entry.second.id);
+      }
+    }
+    for (const auto& session : stale) {
+      erase_session(session);
+    }
   }
 };
 
@@ -1849,7 +2019,7 @@ FenceStatus EpochRuntime::query_fence(const ParticipantId& participant, const Wo
     if (const auto current = Impl::find_incarnation(*owner, boot); current.has_value()) {
       status.incarnation = *current;
     }
-    if (owner->has_active_boot && owner->active_boot != boot) {
+    if (owner->has_active_boot && !Impl::find_incarnation(*owner, boot).has_value()) {
       status.superseded_by = owner->active_boot;
     }
     if (status.fenced) {
@@ -1951,6 +2121,13 @@ EpochAdvanceResult EpochRuntime::advance_epoch(const EpochAdvanceRequest& reques
                              .with("reason", "attempt identifier is nil");
     return result;
   }
+  if (!impl_->is_acceptable_text(request.provenance)) {
+    result.outcome = EpochAdvanceOutcome::MalformedRequest;
+    result.explanation = Explanation(ExplanationCode::MalformedRequest)
+                             .with("reason", "provenance text exceeds the configured bound");
+    return result;
+  }
+
   // Replay classification precedes the expected-epoch check for epoch
   // advancement only. An exact retry of a successful advancement necessarily
   // carries the pre-advancement expectation, and the attempt table is keyed by
@@ -1968,9 +2145,11 @@ EpochAdvanceResult EpochRuntime::advance_epoch(const EpochAdvanceRequest& reques
     }
     result.outcome = static_cast<EpochAdvanceOutcome>(previous->outcome);
     result.epoch = CoordinatorEpoch(previous->auxiliary);
-    if (previous->auxiliary_high != 0 && result.epoch == impl_->state.current_epoch &&
-        !impl_->state.transitions.empty()) {
-      result.transition = impl_->state.transitions.back().id;
+    for (const auto& transition : impl_->state.transitions) {
+      if (transition.to_epoch == result.epoch) {
+        result.transition = transition.id;
+        result.coordinator_boot = transition.coordinator_boot;
+      }
     }
     result.replayed = true;
     result.explanation = Explanation(ExplanationCode::RegistrationIdempotentReplay)
@@ -1996,8 +2175,11 @@ EpochAdvanceResult EpochRuntime::advance_epoch(const EpochAdvanceRequest& reques
     return result;
   }
 
-  UndoLog undo;
-  impl_->mutate_epoch(undo, impl_->state.coordinator_boot, request.cause, true);
+  UndoLog undo = impl_->begin_mutation();
+  // The new epoch is established by this process, also when it opened the store
+  // without advancing and the state still names the previous coordinator.
+  impl_->mutate_epoch(undo, *impl_->options.coordinator_boot, request.cause,
+                      request.provenance.empty() ? impl_->options.provenance : request.provenance, true);
 
   IdempotencyRecord record;
   record.attempt = request.attempt;
@@ -2006,7 +2188,8 @@ EpochAdvanceResult EpochRuntime::advance_epoch(const EpochAdvanceRequest& reques
   record.outcome = static_cast<std::uint16_t>(EpochAdvanceOutcome::Advanced);
   record.auxiliary = impl_->state.current_epoch.value();
   record.auxiliary_high = 1;
-  Impl::remember_attempt(impl_->state.control_attempts, impl_->options.limits, std::move(record));
+  impl_->append_retained(undo, &DurableState::control_attempts,
+                         impl_->options.limits.max_idempotency_records_per_participant, std::move(record));
   impl_->persist(undo);
 
   result.outcome = EpochAdvanceOutcome::Advanced;
@@ -2024,7 +2207,7 @@ EpochAdvanceResult EpochRuntime::advance_epoch(const EpochAdvanceRequest& reques
 
 RegistrationResult EpochRuntime::register_participant(const RegisterParticipantRequest& request) {
   std::unique_lock<std::shared_mutex> lock(impl_->mutex);
-  UndoLog undo;
+  UndoLog undo = impl_->begin_mutation();
   bool mutated = false;
   RegistrationResult result = impl_->apply_registration(request, undo, mutated);
   if (mutated) {
@@ -2038,13 +2221,16 @@ std::vector<RegistrationResult> EpochRuntime::register_participants(
   std::unique_lock<std::shared_mutex> lock(impl_->mutex);
   std::vector<RegistrationResult> results;
   results.reserve(requests.size());
-  UndoLog undo;
+  UndoLog undo = impl_->begin_mutation();
   bool mutated = false;
+  const EpochGeneration previous_generation = impl_->state.generation;
   for (const auto& request : requests) {
     results.push_back(impl_->apply_registration(request, undo, mutated, false));
   }
   if (mutated) {
-    // A batch is one committed state generation, not one per element.
+    // A batch is one committed state generation, not one per element and not
+    // one more per incumbent that an element replaced.
+    impl_->state.generation = previous_generation;
     impl_->bump_generation(undo);
     impl_->persist(undo);
   }
@@ -2053,7 +2239,7 @@ std::vector<RegistrationResult> EpochRuntime::register_participants(
 
 GrantResult EpochRuntime::grant_authority(const GrantAuthorityRequest& request) {
   std::unique_lock<std::shared_mutex> lock(impl_->mutex);
-  UndoLog undo;
+  UndoLog undo = impl_->begin_mutation();
   bool mutated = false;
   GrantResult result = impl_->apply_grant(request, undo, mutated);
   if (mutated) {
@@ -2064,7 +2250,7 @@ GrantResult EpochRuntime::grant_authority(const GrantAuthorityRequest& request) 
 
 RevokeResult EpochRuntime::revoke_authority(const RevokeAuthorityRequest& request) {
   std::unique_lock<std::shared_mutex> lock(impl_->mutex);
-  UndoLog undo;
+  UndoLog undo = impl_->begin_mutation();
   bool mutated = false;
   RevokeResult result = impl_->apply_revoke(request, undo, mutated);
   if (mutated) {
@@ -2075,7 +2261,7 @@ RevokeResult EpochRuntime::revoke_authority(const RevokeAuthorityRequest& reques
 
 RetireResult EpochRuntime::retire_participant(const RetireParticipantRequest& request) {
   std::unique_lock<std::shared_mutex> lock(impl_->mutex);
-  UndoLog undo;
+  UndoLog undo = impl_->begin_mutation();
   bool mutated = false;
   RetireResult result = impl_->apply_retire(request, undo, mutated);
   if (mutated) {
@@ -2099,6 +2285,12 @@ FenceResult EpochRuntime::fence_worker(const FenceWorkerRequest& request) {
     result.outcome = FenceOutcome::MalformedRequest;
     result.explanation = Explanation(ExplanationCode::MalformedRequest)
                              .with("reason", "fence request is structurally invalid");
+    return result;
+  }
+  if (!impl_->is_acceptable_text(request.note)) {
+    result.outcome = FenceOutcome::MalformedRequest;
+    result.explanation = Explanation(ExplanationCode::MalformedRequest)
+                             .with("reason", "note text exceeds the configured bound");
     return result;
   }
   if (request.expected_epoch != impl_->state.current_epoch) {
@@ -2127,8 +2319,12 @@ FenceResult EpochRuntime::fence_worker(const FenceWorkerRequest& request) {
       return result;
     }
     result.outcome = static_cast<FenceOutcome>(previous->outcome);
+    ++participant->replay_hits;
     if (previous->auxiliary != 0) {
       result.fence_generation = FencingGeneration(previous->auxiliary);
+    }
+    if (previous->auxiliary_high != 0) {
+      result.incarnation = IncarnationSequence(previous->auxiliary_high);
     }
     result.explanation = Explanation(ExplanationCode::FenceIdempotent)
                              .with("attempt", request.attempt.to_string())
@@ -2136,7 +2332,7 @@ FenceResult EpochRuntime::fence_worker(const FenceWorkerRequest& request) {
     return result;
   }
 
-  UndoLog undo;
+  UndoLog undo = impl_->begin_mutation();
   bool mutated = false;
   result = impl_->record_fence(request.participant, request.boot, request.reason, request.note, true, undo,
                                mutated);
@@ -2175,15 +2371,23 @@ bool EpochRuntime::bind_session(const SessionBinding& binding) {
   if (!current.has_value() || *current != binding.incarnation) {
     return false;
   }
-  if (impl_->boot_session_index.find(binding.boot.to_string()) != impl_->boot_session_index.end()) {
+  if (impl_->session_index.find(binding.id.to_string()) != impl_->session_index.end()) {
+    // A session represents exactly one incarnation for its whole life.
+    return false;
+  }
+  if (const auto holder = impl_->boot_session_index.find(binding.boot.to_string());
+      holder != impl_->boot_session_index.end() &&
+      impl_->is_session_current(impl_->session_index.at(holder->second))) {
     // One session per worker incarnation.
     return false;
   }
   if (impl_->session_index.size() >= impl_->options.limits.max_sessions) {
+    impl_->drop_stale_sessions();
+  }
+  if (impl_->session_index.size() >= impl_->options.limits.max_sessions) {
     throw resource_limit("session count exceeds limits.max_sessions");
   }
-  impl_->session_index[binding.id.to_string()] = binding;
-  impl_->boot_session_index[binding.boot.to_string()] = binding.id.to_string();
+  impl_->remember_session(binding);
   return true;
 }
 
@@ -2221,7 +2425,7 @@ FenceResult EpochRuntime::close_session(const SessionId& session, SessionClosure
     return result;
   }
   const auto current = Impl::find_incarnation(*participant, binding.boot);
-  if (!current.has_value()) {
+  if (!current.has_value() || *current != binding.incarnation) {
     result.outcome = FenceOutcome::NoFenceRequired;
     result.explanation = Explanation(ExplanationCode::SessionClosed)
                              .with("session", session.to_string())
@@ -2229,12 +2433,17 @@ FenceResult EpochRuntime::close_session(const SessionId& session, SessionClosure
     return result;
   }
 
-  UndoLog undo;
+  UndoLog undo = impl_->begin_mutation();
   bool mutated = false;
+  // Without its fence the loss has not happened yet: the session stays bound, so
+  // that closing it can be repeated.
+  undo.push([this, binding]() { impl_->remember_session(binding); });
   result = impl_->record_fence(binding.participant, binding.boot, fence_reason_for(reason), BoundedText{},
                                false, undo, mutated);
   if (mutated) {
     impl_->persist(undo);
+  } else {
+    undo.commit();
   }
   return result;
 }
@@ -2259,7 +2468,7 @@ std::size_t EpochRuntime::session_count() const {
 
 void EpochRuntime::flush() {
   std::unique_lock<std::shared_mutex> lock(impl_->mutex);
-  impl_->store.save(impl_->state);
+  impl_->save_state();
 }
 
 bool EpochRuntime::check_indexes() const {

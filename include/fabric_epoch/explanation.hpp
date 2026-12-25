@@ -1,6 +1,7 @@
 // Fabric Epoch 1.0.0 - Summon Software Labs
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>

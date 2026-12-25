@@ -30,26 +30,6 @@ std::vector<std::byte> store_file_bytes(const std::filesystem::path& path) {
   return bytes;
 }
 
-/// Builds a complete durable image around an arbitrary payload. This mirrors
-/// the documented layout independently of the library encoder so the tests can
-/// attack representations the encoder would never produce.
-std::vector<std::byte> build_image(const std::vector<std::byte>& payload, std::uint32_t magic,
-                                   std::uint32_t version) {
-  std::vector<std::byte> image;
-  auto push_u32 = [&image](std::uint32_t value) {
-    for (int shift = 0; shift < 32; shift += 8) {
-      image.push_back(static_cast<std::byte>((value >> shift) & 0xFFu));
-    }
-  };
-  push_u32(magic);
-  push_u32(version);
-  push_u32(static_cast<std::uint32_t>(payload.size()));
-  image.insert(image.end(), payload.begin(), payload.end());
-  const auto digest = fe::detail::Sha256::hash(std::span<const std::byte>(image));
-  image.insert(image.end(), digest.begin(), digest.end());
-  return image;
-}
-
 }  // namespace
 
 FE_TEST(persistence, round_trips_every_semantic_field) {

@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -17,6 +19,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -30,8 +33,11 @@ constexpr std::size_t kHeaderSize = 12;
 constexpr std::size_t kDigestSize = 32;
 /// Defence-in-depth ceiling on a declared payload length, applied before the
 /// image is trusted. It is deliberately generous: real images are sized by the
-/// durable participant population, not by a transport-oriented limit.
+/// durable participant population, not by a transport-oriented limit. The
+/// encoder honours it too: an image above it could never be loaded again.
 constexpr std::uint32_t kAbsoluteMaxPayloadLength = 1u << 30;  // 1 GiB
+constexpr std::uint64_t kMaxImageSize = kHeaderSize + std::uint64_t{kAbsoluteMaxPayloadLength} + kDigestSize;
+constexpr std::uint64_t kMaxWatermarkSize = 4096;
 
 [[nodiscard]] std::uint32_t read_u32_le(const std::byte* data) noexcept {
   return static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[0])) |
@@ -47,17 +53,92 @@ void write_u32_le(std::byte* data, std::uint32_t value) noexcept {
   data[3] = static_cast<std::byte>((value >> 24) & 0xFFu);
 }
 
-[[nodiscard]] bool file_exists(const std::filesystem::path& path) {
-  std::error_code error;
-  return std::filesystem::exists(path, error) && !error;
+#if defined(_WIN32)
+
+/// Repeats an operation while another process holds the file open for a moment
+/// (an independent reader, a virus scanner, a backup). Windows refuses to open
+/// or to replace a file during that time. Returns false with the last error
+/// intact once the operation fails for another reason or the wait is used up.
+template <typename Operation>
+[[nodiscard]] bool retry_while_busy(Operation operation) {
+  constexpr int kAttempts = 200;
+  constexpr DWORD kPauseMilliseconds = 10;
+  for (int attempt = 1;; ++attempt) {
+    if (operation()) {
+      return true;
+    }
+    const DWORD error = ::GetLastError();
+    const bool busy = error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION ||
+                      error == ERROR_ACCESS_DENIED || error == ERROR_USER_MAPPED_FILE;
+    if (!busy || attempt == kAttempts) {
+      ::SetLastError(error);
+      return false;
+    }
+    ::Sleep(kPauseMilliseconds);
+  }
 }
 
-[[nodiscard]] std::vector<std::byte> read_all(const std::filesystem::path& path) {
+#else
+
+/// Forces the directory entry of a file to disk. A rename or a creation is
+/// durable only once the directory that records it is.
+void flush_directory_of(const std::filesystem::path& path) {
+  std::filesystem::path directory = path.parent_path();
+  if (directory.empty()) {
+    directory = ".";
+  }
+  const int descriptor = ::open(directory.c_str(), O_RDONLY);
+  if (descriptor < 0) {
+    throw io_failure("cannot open the durable store directory");
+  }
+  int result = 0;
+  do {
+    result = ::fsync(descriptor);
+  } while (result != 0 && errno == EINTR);
+  // Some filesystems cannot flush a directory and report exactly that.
+  const bool flushed = result == 0 || errno == EINVAL;
+  ::close(descriptor);
+  if (!flushed) {
+    throw io_failure("durability barrier failed for the durable store directory");
+  }
+}
+
+#endif
+
+/// True when the file is there and false only when it certainly is not. A file
+/// that cannot be examined is an error: treating it as missing would start a
+/// fresh authority lineage on top of it.
+[[nodiscard]] bool file_exists(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  DWORD error = ERROR_SUCCESS;
+  if (retry_while_busy([&path, &error]() {
+        const bool present = ::GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        error = present ? ERROR_SUCCESS : ::GetLastError();
+        return present || error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+      })) {
+    return error == ERROR_SUCCESS;
+  }
+#else
+  struct stat status {};
+  if (::lstat(path.c_str(), &status) == 0) {
+    return true;
+  }
+  if (errno == ENOENT || errno == ENOTDIR) {
+    return false;
+  }
+#endif
+  throw io_failure("cannot determine whether the durable store file exists");
+}
+
+[[nodiscard]] std::vector<std::byte> read_all(const std::filesystem::path& path, std::uint64_t max_size) {
   std::vector<std::byte> out;
 #if defined(_WIN32)
-  const HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                       FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (handle == INVALID_HANDLE_VALUE) {
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  if (!retry_while_busy([&path, &handle]() {
+        handle = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        return handle != INVALID_HANDLE_VALUE;
+      })) {
     throw io_failure("cannot open durable store for reading");
   }
   LARGE_INTEGER size{};
@@ -68,6 +149,10 @@ void write_u32_le(std::byte* data, std::uint32_t value) noexcept {
   if (size.QuadPart < 0) {
     ::CloseHandle(handle);
     throw corrupt("durable store reports a negative size");
+  }
+  if (static_cast<std::uint64_t>(size.QuadPart) > max_size) {
+    ::CloseHandle(handle);
+    throw resource_limit("durable store file exceeds the absolute ceiling");
   }
   out.resize(static_cast<std::size_t>(size.QuadPart));
   std::size_t offset = 0;
@@ -89,6 +174,9 @@ void write_u32_le(std::byte* data, std::uint32_t value) noexcept {
   std::byte buffer[65536];
   for (;;) {
     const ssize_t got = ::read(descriptor, buffer, sizeof(buffer));
+    if (got < 0 && errno == EINTR) {
+      continue;
+    }
     if (got < 0) {
       ::close(descriptor);
       throw io_failure("read failure while loading durable store");
@@ -97,6 +185,10 @@ void write_u32_le(std::byte* data, std::uint32_t value) noexcept {
       break;
     }
     out.insert(out.end(), buffer, buffer + got);
+    if (out.size() > max_size) {
+      ::close(descriptor);
+      throw resource_limit("durable store file exceeds the absolute ceiling");
+    }
   }
   ::close(descriptor);
 #endif
@@ -133,13 +225,20 @@ void write_all_durable(const std::filesystem::path& path, std::span<const std::b
   std::size_t offset = 0;
   while (offset < data.size()) {
     const ssize_t written = ::write(descriptor, data.data() + offset, data.size() - offset);
+    if (written < 0 && errno == EINTR) {
+      continue;
+    }
     if (written <= 0) {
       ::close(descriptor);
       throw io_failure("short write while persisting durable store");
     }
     offset += static_cast<std::size_t>(written);
   }
-  if (::fsync(descriptor) != 0) {
+  int flushed = 0;
+  do {
+    flushed = ::fsync(descriptor);
+  } while (flushed != 0 && errno == EINTR);
+  if (flushed != 0) {
     ::close(descriptor);
     throw io_failure("durability barrier failed while persisting durable store");
   }
@@ -149,13 +248,16 @@ void write_all_durable(const std::filesystem::path& path, std::span<const std::b
 
 void atomic_replace(const std::filesystem::path& from, const std::filesystem::path& to) {
 #if defined(_WIN32)
-  if (::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+  if (!retry_while_busy([&from, &to]() {
+        return ::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+      })) {
     throw io_failure("atomic replacement of the durable store failed");
   }
 #else
   if (::rename(from.c_str(), to.c_str()) != 0) {
     throw io_failure("atomic replacement of the durable store failed");
   }
+  flush_directory_of(to);
 #endif
 }
 
@@ -207,6 +309,32 @@ class TempFileGuard {
   return out;
 }
 
+[[nodiscard]] std::filesystem::path temporary_for(const std::filesystem::path& path) {
+  std::filesystem::path temporary = path;
+  temporary += ".tmp";
+  temporary += temp_suffix();
+  return temporary;
+}
+
+/// Restores what a file held before a save that could not be completed. If even
+/// that fails the newer content stays: it is complete, it loads, and nothing in
+/// it was ever acknowledged.
+void put_back(const std::filesystem::path& path, const std::optional<std::vector<std::byte>>& content) noexcept {
+  if (!content.has_value()) {
+    remove_quietly(path);
+    return;
+  }
+  try {
+    const std::filesystem::path temporary = temporary_for(path);
+    TempFileGuard guard(temporary);
+    write_all_durable(temporary, std::span<const std::byte>(*content));
+    atomic_replace(temporary, path);
+    guard.release();
+  } catch (const std::exception&) {
+    return;
+  }
+}
+
 [[nodiscard]] std::string trim(std::string_view text) {
   std::size_t begin = 0;
   std::size_t end = text.size();
@@ -251,8 +379,8 @@ DurableState EpochStore::initial_state() const {
 std::vector<std::byte> EpochStore::encode(const DurableState& state) const {
   validate_durable_state(state);
   const std::vector<std::byte> payload = detail::encode_durable_payload(state);
-  if (payload.size() > static_cast<std::size_t>(UINT32_MAX)) {
-    throw resource_limit("durable payload exceeds the representable length");
+  if (payload.size() > kAbsoluteMaxPayloadLength) {
+    throw resource_limit("durable payload length exceeds the absolute ceiling");
   }
   std::vector<std::byte> image;
   image.resize(kHeaderSize);
@@ -295,48 +423,86 @@ DurableState EpochStore::decode(std::span<const std::byte> image) const {
 }
 
 DurableState EpochStore::load() const {
+  // The watermark is read first. A save replaces the image before it raises the
+  // watermark, so an image read afterwards is never older than this value, even
+  // while another process is advancing the epoch.
+  const CoordinatorEpoch watermark = highest_persisted_epoch();
   if (!exists()) {
     if (!options_.create_if_missing) {
       throw io_failure("durable store does not exist and create_if_missing is false");
     }
+    if (!watermark.is_zero()) {
+      throw corrupt("durable store image is missing although its watermark records an epoch: rollback detected");
+    }
     return initial_state();
   }
-  const std::vector<std::byte> image = read_all(options_.path);
+  const std::vector<std::byte> image = read_all(options_.path, kMaxImageSize);
   DurableState state = decode(std::span<const std::byte>(image));
-  if (options_.enable_rollback_watermark) {
-    const CoordinatorEpoch watermark = highest_persisted_epoch();
-    if (state.current_epoch < watermark) {
-      throw corrupt("durable epoch is lower than the persisted watermark: rollback detected");
-    }
+  if (state.current_epoch < watermark) {
+    throw corrupt("durable epoch is lower than the persisted watermark: rollback detected");
   }
   return state;
 }
 
 void EpochStore::save(const DurableState& state) const {
-  // The watermark is read before anything is written: a malformed watermark
-  // must fail the operation before the primary image is replaced, never after.
-  const std::uint64_t previous_watermark = read_watermark();
+  // Saves of one process run one after the other, so that an older one can
+  // never slip in between the image and the watermark of a newer one.
+  static std::mutex save_mutex;
+  const std::lock_guard<std::mutex> lock(save_mutex);
+
   const std::vector<std::byte> image = encode(state);
   const std::filesystem::path directory = options_.path.parent_path();
   std::error_code error;
   if (!directory.empty() && !std::filesystem::exists(directory, error)) {
+#if !defined(_WIN32)
+    std::vector<std::filesystem::path> created;
+    for (std::filesystem::path missing = directory;
+         !missing.empty() && !std::filesystem::exists(missing, error); missing = missing.parent_path()) {
+      created.push_back(missing);
+    }
+#endif
     std::filesystem::create_directories(directory, error);
     if (error) {
       throw io_failure("cannot create the durable store directory");
     }
+#if !defined(_WIN32)
+    for (const auto& entry : created) {
+      flush_directory_of(entry);
+    }
+#endif
   }
 
-  std::filesystem::path temporary = options_.path;
-  temporary += ".tmp";
-  temporary += temp_suffix();
+  const std::filesystem::path temporary = temporary_for(options_.path);
   TempFileGuard guard(temporary);
-
   write_all_durable(temporary, std::span<const std::byte>(image));
+
+  // The watermark is read before the primary image is replaced: a malformed
+  // watermark must fail the operation, and so must a watermark above this
+  // epoch. It means that a newer coordinator has taken the store over, and an
+  // image written now would be rejected as a rollback by every later load.
+  const std::uint64_t previous_watermark = read_watermark();
+  if (state.current_epoch.value() < previous_watermark) {
+    throw corrupt("a newer epoch has already been persisted: refusing to roll the durable store back");
+  }
+  const bool raise_watermark =
+      options_.enable_rollback_watermark && state.current_epoch.value() > previous_watermark;
+  std::optional<std::vector<std::byte>> previous_image;
+  if (raise_watermark && exists()) {
+    previous_image = read_all(options_.path, kMaxImageSize);
+  }
+
   atomic_replace(temporary, options_.path);
   guard.release();
 
-  if (options_.enable_rollback_watermark && state.current_epoch.value() > previous_watermark) {
-    write_watermark(state.current_epoch);
+  if (raise_watermark) {
+    try {
+      write_watermark(state.current_epoch);
+    } catch (...) {
+      // The caller is told that nothing was persisted and keeps the previous
+      // state, so the previous image has to be the authoritative one again.
+      put_back(options_.path, previous_image);
+      throw;
+    }
   }
 }
 
@@ -348,7 +514,7 @@ std::uint64_t EpochStore::read_watermark() const {
   if (!file_exists(path)) {
     return 0;
   }
-  const std::vector<std::byte> raw = read_all(path);
+  const std::vector<std::byte> raw = read_all(path, kMaxWatermarkSize);
   const std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
   std::size_t first_newline = text.find('\n');
   if (first_newline == std::string::npos) {
@@ -382,9 +548,7 @@ void EpochStore::write_watermark(CoordinatorEpoch epoch) const {
   const std::span<const std::byte> payload(bytes, text.size());
 
   const std::filesystem::path target = watermark_path();
-  std::filesystem::path temporary = target;
-  temporary += ".tmp";
-  temporary += temp_suffix();
+  const std::filesystem::path temporary = temporary_for(target);
   TempFileGuard guard(temporary);
   write_all_durable(temporary, payload);
   atomic_replace(temporary, target);

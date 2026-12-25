@@ -69,6 +69,35 @@ std::optional<std::uint64_t> Arguments::get_unsigned(std::string_view key) const
   return out;
 }
 
+std::optional<std::uint16_t> Arguments::get_port(std::string_view key, std::uint16_t lowest) const {
+  const auto value = get_unsigned(key);
+  if (!value.has_value()) {
+    return std::nullopt;
+  }
+  if (*value < lowest || *value > 65535u) {
+    throw invalid_argument("option --" + std::string(key) + " must be a TCP port between " +
+                           std::to_string(lowest) + " and 65535");
+  }
+  return static_cast<std::uint16_t>(*value);
+}
+
+void Arguments::require_only(std::initializer_list<std::string_view> with_value,
+                             std::initializer_list<std::string_view> flags,
+                             std::size_t max_positional) const {
+  for (const auto& entry : options) {
+    if (std::find(flags.begin(), flags.end(), entry.first) != flags.end()) {
+      if (!entry.second.empty()) {
+        throw invalid_argument("option --" + entry.first + " takes no value");
+      }
+    } else if (std::find(with_value.begin(), with_value.end(), entry.first) == with_value.end()) {
+      throw invalid_argument("unknown option --" + entry.first);
+    }
+  }
+  if (positional.size() > max_positional) {
+    throw invalid_argument("unexpected argument: " + positional[max_positional]);
+  }
+}
+
 Arguments parse_arguments(int argc, char** argv) {
   Arguments parsed;
   for (int index = 1; index < argc; ++index) {

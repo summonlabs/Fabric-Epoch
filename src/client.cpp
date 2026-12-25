@@ -2,7 +2,11 @@
 #include "fabric_epoch/client.hpp"
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -15,6 +19,13 @@ namespace {
 
 [[nodiscard]] MutationAttemptId request_identifier() { return MutationAttemptId::generate(); }
 
+/// Error code the coordinator answers a query for a participant it does not
+/// know with.
+constexpr std::uint16_t kUnknownParticipant = 2;
+
+/// Longest time wait_for_disconnect() keeps the connection to itself.
+constexpr std::uint32_t kIdleWaitMilliseconds = 50;
+
 }  // namespace
 
 struct CoordinatorClient::Impl {
@@ -24,9 +35,14 @@ struct CoordinatorClient::Impl {
   CoordinatorEpoch epoch;
   std::uint64_t sequence = 1;
   bool hello_done = false;
-  /// Set by close() and request_shutdown() so a blocked wait_for_disconnect()
-  /// is released deterministically instead of relying on socket teardown.
-  bool disconnect_wait_cancelled = false;
+  std::optional<std::uint64_t> last_received_sequence;
+
+  // The connection belongs to the thread that holds the client's mutex. Other
+  // threads never touch it; they raise one of these instead.
+  /// close() calls under way: whatever holds the connection gives up.
+  std::atomic<int> closing{0};
+  /// Raised by close() and request_shutdown(): releases wait_for_disconnect().
+  std::atomic<std::uint64_t> wait_releases{0};
 
   explicit Impl(ClientOptions client_options) : options(std::move(client_options)) {}
 
@@ -42,18 +58,19 @@ struct CoordinatorClient::Impl {
     }
   }
 
-  void send(MessageType type, const MutationAttemptId& request_id, std::span<const std::byte> payload) {
-    ensure_connected();
-    const std::vector<std::byte> bytes =
-        encode_frame(type, sequence++, epoch, request_id, payload, options.limits);
-    socket.send_all(std::span<const std::byte>(bytes));
+  [[nodiscard]] net::WhileWaiting until_closed() const {
+    return [this]() {
+      if (closing.load() != 0) {
+        throw io_failure("the client was closed while a call was under way");
+      }
+    };
   }
 
   /// Reads one response frame. Returns false when the peer closed the
   /// connection before a frame started arriving.
-  [[nodiscard]] bool receive(Frame& frame) {
+  [[nodiscard]] bool receive(Frame& frame, const net::WhileWaiting& while_waiting) {
     std::array<std::byte, frame_header_size> header{};
-    if (!socket.recv_exact(header)) {
+    if (!socket.recv_exact(header, while_waiting)) {
       return false;
     }
     const std::uint32_t length = peek_payload_length(header);
@@ -61,31 +78,77 @@ struct CoordinatorClient::Impl {
       throw resource_limit("declared response payload exceeds limits.max_frame_payload");
     }
     std::vector<std::byte> payload(length);
-    if (length != 0 && !socket.recv_exact(payload)) {
+    if (length != 0 && !socket.recv_exact(payload, while_waiting)) {
       throw io_failure("coordinator closed the connection in the middle of a frame payload");
     }
     frame = decode_frame(header, payload, options.limits);
+    if (last_received_sequence.has_value() && frame.header.sequence <= *last_received_sequence) {
+      throw protocol_violation("the frame sequence of the coordinator does not advance");
+    }
+    last_received_sequence = frame.header.sequence;
     return true;
+  }
+
+  void send(MessageType type, const MutationAttemptId& request_id, std::span<const std::byte> payload) {
+    ensure_connected();
+    // A request that cannot be encoded leaves the connection as it was.
+    const std::vector<std::byte> bytes =
+        encode_frame(type, sequence++, epoch, request_id, payload, options.limits);
+    try {
+      socket.send_all(std::span<const std::byte>(bytes), until_closed());
+    } catch (...) {
+      socket.close();
+      throw;
+    }
+  }
+
+  /// Sends one request and returns its answer: a frame of the expected type or
+  /// an ERROR frame. When the exchange fails, or something else than the answer
+  /// arrives, the connection is closed: a later call would otherwise take what
+  /// is still under way for its own answer.
+  [[nodiscard]] Frame exchange_any(MessageType request_type, MessageType expected_type,
+                                   const MutationAttemptId& request_id,
+                                   std::span<const std::byte> payload) {
+    send(request_type, request_id, payload);
+    try {
+      Frame frame;
+      if (!receive(frame, until_closed())) {
+        throw io_failure("coordinator closed the connection before responding");
+      }
+      if (frame.header.type != MessageType::Error && frame.header.type != expected_type) {
+        throw protocol_violation(std::string("unexpected response type ") +
+                                 std::string(to_string(frame.header.type)));
+      }
+      if (frame.header.request_id != request_id.bytes()) {
+        // An ERROR without an identifier refuses the connection as a whole: the
+        // coordinator could not read what it received.
+        if (frame.header.type != MessageType::Error ||
+            !MutationAttemptId::from_bytes(frame.header.request_id).is_nil()) {
+          throw protocol_violation("the coordinator answered another request");
+        }
+        throw protocol_violation("coordinator refused the connection: " +
+                                 decode_error(frame.payload, options.limits).message);
+      }
+      return frame;
+    } catch (...) {
+      socket.close();
+      throw;
+    }
   }
 
   [[nodiscard]] Frame exchange(MessageType request_type, MessageType expected_type,
                                const MutationAttemptId& request_id,
                                std::span<const std::byte> payload) {
-    send(request_type, request_id, payload);
-    Frame frame;
-    if (!receive(frame)) {
-      throw io_failure("coordinator closed the connection before responding");
-    }
+    Frame frame = exchange_any(request_type, expected_type, request_id, payload);
     if (frame.header.type == MessageType::Error) {
-      const ErrorPayload error = decode_error(frame.payload, options.limits);
-      throw EpochError(ErrorCategory::ProtocolViolation,
-                       "coordinator rejected the request: " + error.message);
-    }
-    if (frame.header.type != expected_type) {
-      throw protocol_violation(std::string("unexpected response type ") +
-                               std::string(to_string(frame.header.type)));
+      throw rejected(frame);
     }
     return frame;
+  }
+
+  [[nodiscard]] EpochError rejected(const Frame& frame) const {
+    const ErrorPayload error = decode_error(frame.payload, options.limits);
+    return EpochError(ErrorCategory::ProtocolViolation, "coordinator rejected the request: " + error.message);
   }
 };
 
@@ -101,14 +164,18 @@ void CoordinatorClient::connect() {
                                   impl_->options.connect_timeout_milliseconds);
   impl_->hello_done = false;
   impl_->sequence = 1;
-  impl_->disconnect_wait_cancelled = false;
+  impl_->last_received_sequence.reset();
 }
 
 void CoordinatorClient::close() {
+  // Raised before the mutex is taken: a call that waits for the coordinator
+  // holds it and gives up on this.
+  impl_->closing.fetch_add(1);
+  impl_->wait_releases.fetch_add(1);
   std::lock_guard<std::mutex> lock(mutex_);
-  impl_->disconnect_wait_cancelled = true;
   impl_->socket.close();
   impl_->hello_done = false;
+  impl_->closing.fetch_sub(1);
 }
 
 bool CoordinatorClient::connected() const {
@@ -118,19 +185,12 @@ bool CoordinatorClient::connected() const {
 
 HelloAckPayload CoordinatorClient::hello(std::string_view role) {
   std::lock_guard<std::mutex> lock(mutex_);
-  impl_->ensure_connected();
   const std::vector<std::byte> payload = encode_hello(version_string, role);
-  impl_->send(MessageType::Hello, request_identifier(), std::span<const std::byte>(payload));
-  Frame frame;
-  if (!impl_->receive(frame)) {
-    throw io_failure("coordinator closed the connection during HELLO");
-  }
+  const Frame frame = impl_->exchange_any(MessageType::Hello, MessageType::HelloAck, request_identifier(),
+                                          std::span<const std::byte>(payload));
   if (frame.header.type == MessageType::Error) {
     const ErrorPayload error = decode_error(frame.payload, impl_->options.limits);
     throw EpochError(ErrorCategory::ProtocolViolation, "HELLO rejected: " + error.message);
-  }
-  if (frame.header.type != MessageType::HelloAck) {
-    throw protocol_violation("coordinator did not answer HELLO with HELLO_ACK");
   }
   HelloAckPayload ack = decode_hello_ack(frame.payload, impl_->options.limits);
   impl_->session = ack.session;
@@ -213,16 +273,14 @@ std::optional<ParticipantView> CoordinatorClient::query_participant(const Partic
   std::lock_guard<std::mutex> lock(mutex_);
   impl_->ensure_hello();
   const std::vector<std::byte> payload = encode_query_participant(participant, impl_->options.limits);
-  impl_->send(MessageType::QueryParticipant, request_identifier(), std::span<const std::byte>(payload));
-  Frame frame;
-  if (!impl_->receive(frame)) {
-    throw io_failure("coordinator closed the connection before responding");
-  }
+  const Frame frame = impl_->exchange_any(MessageType::QueryParticipant, MessageType::ParticipantState,
+                                          request_identifier(), std::span<const std::byte>(payload));
   if (frame.header.type == MessageType::Error) {
-    return std::nullopt;
-  }
-  if (frame.header.type != MessageType::ParticipantState) {
-    throw protocol_violation("unexpected response type for a participant query");
+    // Only this one error says that the participant does not exist.
+    if (decode_error(frame.payload, impl_->options.limits).code == kUnknownParticipant) {
+      return std::nullopt;
+    }
+    throw impl_->rejected(frame);
   }
   return decode_participant_view(frame.payload, impl_->options.limits);
 }
@@ -247,38 +305,50 @@ Explanation CoordinatorClient::explain(const ParticipantId& participant, const W
 }
 
 void CoordinatorClient::request_shutdown() {
+  impl_->wait_releases.fetch_add(1);
   std::lock_guard<std::mutex> lock(mutex_);
   impl_->ensure_hello();
   const std::vector<std::byte> payload = encode_snapshot_request(impl_->options.limits);
   impl_->send(MessageType::Shutdown, request_identifier(), std::span<const std::byte>(payload));
-  impl_->disconnect_wait_cancelled = true;
   impl_->socket.close();
 }
 
 void CoordinatorClient::wait_for_disconnect() {
-  // A short wait budget keeps close() able to release this call; the loop
-  // itself never gives up on its own, so an idle but healthy session is not
-  // mistaken for a disconnect.
+  // The loop itself never gives up on its own, so an idle but healthy session
+  // is not mistaken for a disconnect.
+  Impl& impl = *impl_;
+  const std::uint64_t releases = impl.wait_releases.load();
+  const auto released = [&impl, releases]() { return impl.wait_releases.load() != releases; };
   for (;;) {
-    bool finished = false;
     {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (!impl_->socket.valid() || impl_->disconnect_wait_cancelled) {
-        finished = true;
-      } else if (impl_->socket.wait_readable(200)) {
-        Frame frame;
-        if (!impl_->receive(frame)) {
-          finished = true;
+      const std::lock_guard<std::mutex> lock(mutex_);
+      if (released() || !impl.socket.valid()) {
+        return;
+      }
+      if (impl.socket.wait_readable(kIdleWaitMilliseconds)) {
+        try {
+          Frame frame;
+          const bool open = impl.receive(frame, [&released]() {
+            if (released()) {
+              throw io_failure("the wait for the disconnect was released");
+            }
+          });
+          if (!open) {
+            impl.socket.close();
+            return;
+          }
+        } catch (const EpochError&) {
+          if (released()) {
+            return;
+          }
+          impl.socket.close();
+          throw;
         }
       }
     }
-    if (finished) {
-      break;
-    }
+    // The connection is shared: a call that waits for it gets its turn.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  std::lock_guard<std::mutex> lock(mutex_);
-  impl_->disconnect_wait_cancelled = true;
-  impl_->socket.close();
 }
 
 }  // namespace fabric_epoch

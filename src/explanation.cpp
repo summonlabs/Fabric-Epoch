@@ -59,8 +59,9 @@ Explanation::Explanation(ExplanationCode code) : code_(code) {}
 
 Explanation& Explanation::with(std::string key, std::string value) {
   details_.emplace_back(std::move(key), std::move(value));
-  std::sort(details_.begin(), details_.end(),
-            [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+  // Ordered by key and value: the rendering depends on the details alone, also
+  // when one key occurs more than once.
+  std::sort(details_.begin(), details_.end());
   return *this;
 }
 

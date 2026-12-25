@@ -33,20 +33,25 @@ class EpochStore {
  public:
   explicit EpochStore(StoreOptions options);
 
+  /// False only when the image is certainly absent. Throws EpochError with
+  /// category IoFailure when that cannot be determined.
   [[nodiscard]] bool exists() const;
   [[nodiscard]] const std::filesystem::path& path() const noexcept { return options_.path; }
   [[nodiscard]] std::filesystem::path watermark_path() const;
 
   /// Loads and fully validates the durable image. Throws EpochError with
   /// category CorruptState / IntegrityFailure / UnsupportedVersion on any
-  /// rejection; never returns a partially trusted image.
+  /// rejection; never returns a partially trusted image. A missing image whose
+  /// watermark records an epoch is a rollback, not a fresh start.
   [[nodiscard]] DurableState load() const;
 
   /// Returns an empty initial state for a store that does not exist yet.
   [[nodiscard]] DurableState initial_state() const;
 
   /// Persists atomically: temp file in the same directory, flush, durability
-  /// barrier, then replace. Returns only after the replacement is durable.
+  /// barrier, then replace. Returns only after the replacement is durable. When
+  /// the watermark cannot be raised the previous image is put back. An epoch
+  /// below the watermark is refused with category CorruptState.
   void save(const DurableState& state) const;
 
   /// Highest epoch ever durably persisted, read from the watermark sidecar.

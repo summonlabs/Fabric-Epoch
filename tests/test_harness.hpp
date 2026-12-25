@@ -97,7 +97,9 @@ class ChildProcess {
   void close_handles() noexcept;
 
   void* process_ = nullptr;
+#if defined(_WIN32)
   void* thread_ = nullptr;
+#endif
   void* stdout_read_ = nullptr;
   std::uint32_t process_id_ = 0;
   bool exited_ = false;

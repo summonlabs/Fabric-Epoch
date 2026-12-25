@@ -1,13 +1,19 @@
 // Fabric Epoch 1.0.0 - Summon Software Labs
 #include "socket.hpp"
 
-#include <array>
+#include <algorithm>
+#include <chrono>
+#include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "fabric_epoch/error.hpp"
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #if defined(_MSC_VER)
 // ws2tcpip.h defines an inline WSAGetIPUserMtu() whose error path leaves its
@@ -22,13 +28,15 @@
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
+#if defined(_MSC_VER)
 #pragma comment(lib, "ws2_32.lib")
+#endif
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cerrno>
@@ -39,9 +47,11 @@ namespace {
 
 #if defined(_WIN32)
 using native_handle = SOCKET;
+using IoSize = int;
 constexpr native_handle kInvalid = INVALID_SOCKET;
 #else
 using native_handle = int;
+using IoSize = std::size_t;
 constexpr native_handle kInvalid = -1;
 #endif
 
@@ -68,26 +78,96 @@ void close_native(std::intptr_t handle) noexcept {
 #endif
 }
 
-/// Classifies a socket error as "peer went away" so that it is reported as a
-/// clean close rather than an infrastructure failure.
-/// True when the last socket error was a receive timeout rather than a peer
-/// disconnect or a genuine transport failure.
-[[nodiscard]] bool is_timeout_error() noexcept {
-#if defined(_WIN32)
-  const int code = ::WSAGetLastError();
-  return code == WSAETIMEDOUT;
+/// Longest time a transfer waits before its caller is asked again whether to go
+/// on. Data ends the wait at once, so this bounds only how late a deadline or a
+/// stop request is seen.
+constexpr std::uint32_t kWaitSliceMilliseconds = 50;
+
+#if defined(MSG_NOSIGNAL)
+// A peer that is gone is an error of this call, never a signal that ends the
+// process.
+constexpr int kSendFlags = MSG_NOSIGNAL;
 #else
-  return errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT;
+constexpr int kSendFlags = 0;
+#endif
+
+[[nodiscard]] bool is_would_block_error() noexcept {
+#if defined(_WIN32)
+  return ::WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+  return errno == EAGAIN || errno == EWOULDBLOCK;
 #endif
 }
 
+[[nodiscard]] bool is_interrupted_error() noexcept {
+#if defined(_WIN32)
+  return ::WSAGetLastError() == WSAEINTR;
+#else
+  return errno == EINTR;
+#endif
+}
+
+/// Classifies a socket error as "peer went away" so that it is reported as a
+/// clean close rather than an infrastructure failure.
 [[nodiscard]] bool is_disconnect_error() noexcept {
 #if defined(_WIN32)
   const int code = ::WSAGetLastError();
   return code == WSAECONNRESET || code == WSAECONNABORTED || code == WSAESHUTDOWN ||
-         code == WSAENOTCONN || code == WSAEINTR;
+         code == WSAENOTCONN || code == WSAENETRESET || code == WSAETIMEDOUT;
 #else
-  return errno == ECONNRESET || errno == EPIPE || errno == EINTR || errno == ENOTCONN;
+  return errno == ECONNRESET || errno == ECONNABORTED || errno == EPIPE || errno == ENOTCONN ||
+         errno == ETIMEDOUT;
+#endif
+}
+
+[[nodiscard]] bool set_non_blocking(native_handle handle) noexcept {
+#if defined(_WIN32)
+  u_long enabled = 1;
+  return ::ioctlsocket(handle, static_cast<long>(FIONBIO), &enabled) == 0;
+#else
+  const int flags = ::fcntl(handle, F_GETFL, 0);
+  return flags >= 0 && ::fcntl(handle, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+}
+
+void set_no_delay(native_handle handle) noexcept {
+  int enabled = 1;
+  ::setsockopt(handle, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
+#if defined(SO_NOSIGPIPE)
+  ::setsockopt(handle, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
+#endif
+}
+
+enum class Interest { Read, Write };
+
+/// Returns false when the budget expired or a signal ended the wait early. A
+/// socket error counts as ready: the next operation on the socket reports it,
+/// and a loop around this wait cannot spin on it.
+[[nodiscard]] bool wait_ready(native_handle handle, Interest interest,
+                              std::uint32_t timeout_milliseconds) noexcept {
+#if defined(_WIN32)
+  fd_set ready;
+  FD_ZERO(&ready);
+  FD_SET(handle, &ready);
+  // A connection attempt that failed is reported here and nowhere else.
+  fd_set failed;
+  FD_ZERO(&failed);
+  FD_SET(handle, &failed);
+  timeval budget{};
+  budget.tv_sec = static_cast<long>(timeout_milliseconds / 1000u);
+  budget.tv_usec = static_cast<long>((timeout_milliseconds % 1000u) * 1000u);
+  const bool reading = interest == Interest::Read;
+  return ::select(0, reading ? &ready : nullptr, reading ? nullptr : &ready, reading ? nullptr : &failed,
+                  &budget) != 0;
+#else
+  // poll() has no bound on the descriptor value; select() corrupts memory for
+  // every descriptor from FD_SETSIZE on.
+  pollfd entry{};
+  entry.fd = handle;
+  entry.events = interest == Interest::Read ? POLLIN : POLLOUT;
+  constexpr auto kLongest = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
+  const int ready = ::poll(&entry, 1, static_cast<int>(std::min(timeout_milliseconds, kLongest)));
+  return ready > 0 || (ready < 0 && errno != EINTR);
 #endif
 }
 
@@ -122,83 +202,88 @@ void Socket::close() noexcept {
   }
   const std::intptr_t handle = handle_;
   handle_ = -1;
-  // Shutting down in both directions before closing is what releases a thread
-  // blocked in recv on another thread. Relying on close() alone is not a
-  // portable way to wake a blocked receive.
   ::shutdown(to_native(handle), 2 /* SD_BOTH */);
   close_native(handle);
 }
 
-void Socket::set_receive_timeout(std::uint32_t timeout_milliseconds) {
-#if defined(_WIN32)
-  const DWORD budget = timeout_milliseconds;
-  ::setsockopt(to_native(handle_), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&budget),
-               sizeof(budget));
-#else
-  timeval budget{};
-  budget.tv_sec = static_cast<long>(timeout_milliseconds / 1000u);
-  budget.tv_usec = static_cast<long>((timeout_milliseconds % 1000u) * 1000u);
-  ::setsockopt(to_native(handle_), SOL_SOCKET, SO_RCVTIMEO, &budget, sizeof(budget));
-#endif
-}
-
-void Socket::send_all(std::span<const std::byte> data) {
+void Socket::send_all(std::span<const std::byte> data, const WhileWaiting& while_waiting) {
   std::size_t offset = 0;
   while (offset < data.size()) {
     const std::size_t remaining = data.size() - offset;
-    const int chunk = static_cast<int>(remaining > (1u << 20) ? (1u << 20) : remaining);
-    const int sent = ::send(to_native(handle_), reinterpret_cast<const char*>(data.data() + offset), chunk, 0);
-    if (sent <= 0) {
-      if (is_disconnect_error()) {
-        throw io_failure("peer closed the connection while sending");
-      }
-      throw io_failure("socket send failed");
+    const auto chunk = static_cast<IoSize>(remaining > (1u << 20) ? (1u << 20) : remaining);
+    const auto sent =
+        ::send(to_native(handle_), reinterpret_cast<const char*>(data.data() + offset), chunk, kSendFlags);
+    if (sent > 0) {
+      offset += static_cast<std::size_t>(sent);
+      continue;
     }
-    offset += static_cast<std::size_t>(sent);
+    if (is_would_block_error()) {
+      while_waiting();
+      (void)wait_ready(to_native(handle_), Interest::Write, kWaitSliceMilliseconds);
+      continue;
+    }
+    if (is_interrupted_error()) {
+      continue;
+    }
+    if (is_disconnect_error()) {
+      throw io_failure("peer closed the connection while sending");
+    }
+    throw io_failure("socket send failed");
   }
 }
 
-bool Socket::recv_exact(std::span<std::byte> data) {
+bool Socket::recv_exact(std::span<std::byte> data, const WhileWaiting& while_waiting) {
   std::size_t offset = 0;
   while (offset < data.size()) {
     const std::size_t remaining = data.size() - offset;
-    const int chunk = static_cast<int>(remaining > (1u << 20) ? (1u << 20) : remaining);
-    const int got = ::recv(to_native(handle_), reinterpret_cast<char*>(data.data() + offset), chunk, 0);
+    const auto chunk = static_cast<IoSize>(remaining > (1u << 20) ? (1u << 20) : remaining);
+    const auto got = ::recv(to_native(handle_), reinterpret_cast<char*>(data.data() + offset), chunk, 0);
+    if (got > 0) {
+      offset += static_cast<std::size_t>(got);
+      continue;
+    }
     if (got == 0) {
       if (offset == 0) {
         return false;
       }
       throw io_failure("peer closed the connection in the middle of a frame");
     }
-    if (got < 0) {
-      if (is_timeout_error()) {
-        if (offset == 0) {
-          return false;
-        }
-        throw protocol_violation("peer stopped in the middle of a frame within the receive budget");
-      }
-      if (is_disconnect_error()) {
-        if (offset == 0) {
-          return false;
-        }
-        throw io_failure("connection was reset in the middle of a frame");
-      }
-      throw io_failure("socket receive failed");
+    if (is_would_block_error()) {
+      while_waiting();
+      (void)wait_ready(to_native(handle_), Interest::Read, kWaitSliceMilliseconds);
+      continue;
     }
-    offset += static_cast<std::size_t>(got);
+    if (is_interrupted_error()) {
+      continue;
+    }
+    if (is_disconnect_error()) {
+      if (offset == 0) {
+        return false;
+      }
+      throw io_failure("connection was reset in the middle of a frame");
+    }
+    throw io_failure("socket receive failed");
   }
   return true;
 }
 
 bool Socket::wait_readable(std::uint32_t timeout_milliseconds) {
-  fd_set readable;
-  FD_ZERO(&readable);
-  FD_SET(to_native(handle_), &readable);
-  timeval budget{};
-  budget.tv_sec = static_cast<long>(timeout_milliseconds / 1000u);
-  budget.tv_usec = static_cast<long>((timeout_milliseconds % 1000u) * 1000u);
-  const int ready = ::select(static_cast<int>(handle_) + 1, &readable, nullptr, nullptr, &budget);
-  return ready > 0;
+  return wait_ready(to_native(handle_), Interest::Read, timeout_milliseconds);
+}
+
+Listener::Listener(Listener&& other) noexcept
+    : handle_(other.handle_), bound_port_(other.bound_port_) {
+  other.handle_ = -1;
+}
+
+Listener& Listener::operator=(Listener&& other) noexcept {
+  if (this != &other) {
+    close();
+    handle_ = other.handle_;
+    bound_port_ = other.bound_port_;
+    other.handle_ = -1;
+  }
+  return *this;
 }
 
 Listener::~Listener() { close(); }
@@ -232,6 +317,12 @@ void Listener::bind_and_listen(const std::string& address, std::uint16_t port, s
     close();
     throw io_failure("cannot bind the coordinator listening socket");
   }
+  // A connection can be gone again between the wait and the accept; a blocking
+  // accept would then hold the owning thread until the next peer connects.
+  if (!set_non_blocking(handle)) {
+    close();
+    throw io_failure("cannot switch the coordinator socket to non-blocking operation");
+  }
   if (::listen(handle, static_cast<int>(backlog)) != 0) {
     close();
     throw io_failure("cannot listen on the coordinator socket");
@@ -253,23 +344,24 @@ Socket Listener::accept_one(std::uint32_t wait_milliseconds) {
   if (handle_ == -1) {
     return Socket{};
   }
-  fd_set readable;
-  FD_ZERO(&readable);
-  FD_SET(to_native(handle_), &readable);
-  timeval budget{};
-  budget.tv_sec = static_cast<long>(wait_milliseconds / 1000u);
-  budget.tv_usec = static_cast<long>((wait_milliseconds % 1000u) * 1000u);
-  if (::select(static_cast<int>(handle_) + 1, &readable, nullptr, nullptr, &budget) <= 0) {
+  if (!wait_ready(to_native(handle_), Interest::Read, wait_milliseconds)) {
     return Socket{};
   }
   const native_handle accepted = ::accept(to_native(handle_), nullptr, nullptr);
   if (accepted == kInvalid) {
+    if (!is_would_block_error() && !is_interrupted_error() && !is_disconnect_error()) {
+      // The connection stays pending (for example without a free descriptor), so
+      // the next wait returns at once: pause instead of spinning.
+      std::this_thread::sleep_for(std::chrono::milliseconds(std::min(wait_milliseconds, kWaitSliceMilliseconds)));
+    }
     return Socket{};
   }
-  int no_delay = 1;
-  ::setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&no_delay),
-               sizeof(no_delay));
-  return Socket(static_cast<std::intptr_t>(accepted));
+  Socket peer(static_cast<std::intptr_t>(accepted));
+  if (!set_non_blocking(accepted)) {
+    return Socket{};
+  }
+  set_no_delay(accepted);
+  return peer;
 }
 
 void Listener::shutdown() noexcept {
@@ -304,36 +396,32 @@ Socket connect_to(const std::string& host, std::uint16_t port, std::uint32_t tim
     throw invalid_argument("connect host is not a valid IPv4 literal");
   }
 
-#if defined(_WIN32)
-  u_long non_blocking = 1;
-  ::ioctlsocket(handle, FIONBIO, &non_blocking);
-#else
-  const int flags = ::fcntl(handle, F_GETFL, 0);
-  ::fcntl(handle, F_SETFL, flags | O_NONBLOCK);
-#endif
+  if (!set_non_blocking(handle)) {
+    throw io_failure("cannot switch the client socket to non-blocking operation");
+  }
 
-  const int result = ::connect(handle, reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint));
-  bool connected = result == 0;
-  if (!connected) {
+  if (::connect(handle, reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint)) != 0) {
 #if defined(_WIN32)
     const int error = ::WSAGetLastError();
     const bool in_progress = error == WSAEWOULDBLOCK || error == WSAEINPROGRESS ||
                              error == WSAEINVAL || error == WSAENOTCONN;
 #else
-    const bool in_progress = errno == EINPROGRESS || errno == EWOULDBLOCK;
+    const bool in_progress = errno == EINPROGRESS || errno == EWOULDBLOCK || errno == EINTR;
 #endif
     if (!in_progress) {
       throw io_failure("coordinator connection was refused");
     }
-    fd_set writable;
-    FD_ZERO(&writable);
-    FD_SET(handle, &writable);
-    timeval budget{};
-    budget.tv_sec = static_cast<long>(timeout_milliseconds / 1000u);
-    budget.tv_usec = static_cast<long>((timeout_milliseconds % 1000u) * 1000u);
-    const int ready = ::select(static_cast<int>(handle) + 1, nullptr, &writable, nullptr, &budget);
-    if (ready <= 0) {
-      throw io_failure("coordinator connection timed out");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_milliseconds);
+    for (;;) {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+      const auto budget = static_cast<std::uint32_t>(std::max<long long>(left.count(), 0));
+      if (wait_ready(handle, Interest::Write, budget)) {
+        break;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        throw io_failure("coordinator connection timed out");
+      }
     }
     int socket_error = 0;
 #if defined(_WIN32)
@@ -348,15 +436,7 @@ Socket connect_to(const std::string& host, std::uint16_t port, std::uint32_t tim
       throw io_failure("coordinator connection failed");
     }
   }
-
-#if defined(_WIN32)
-  non_blocking = 0;
-  ::ioctlsocket(handle, FIONBIO, &non_blocking);
-#else
-  ::fcntl(handle, F_SETFL, flags);
-#endif
-  int no_delay = 1;
-  ::setsockopt(handle, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&no_delay), sizeof(no_delay));
+  set_no_delay(handle);
   return client;
 }
 
